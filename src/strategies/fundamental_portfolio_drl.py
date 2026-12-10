@@ -18,7 +18,7 @@ except ImportError:
     import gym
 
 from finrl.agents.stablebaselines3.models import DRLAgent
-from finrl.meta.env_portfolio_allocation.env_portfolio import StockPortfolioEnv
+from portfolio_env import StockPortfolioEnv
 from finrl.meta.preprocessor.preprocessors import FeatureEngineer
 from finrl.meta.preprocessor.preprocessors import data_split
 from finrl import config
@@ -520,17 +520,15 @@ def main():
         # lxy: adjust state_space =stock_dim^2 + stock_dim * len(indicators)
         # lxy: vols + top-K eigenvalues + per-stock tech indicators 
     # state_space = stock_dimension ** 2 + stock_dimension * len(config.INDICATORS)
-        K_EIG = 10  #  must be <= stock_dimension
+        K_EIG = min(10, stock_dimension)
         state_space = stock_dimension + K_EIG + stock_dimension * len(config.INDICATORS)
         env_kwargs = {
-        "hmax": 100, 
         "initial_amount": 1000000, 
         "transaction_cost_pct": 0.001, 
         "state_space": state_space, 
         "stock_dim": stock_dimension, 
         "tech_indicator_list": config.INDICATORS, 
         "action_space": stock_dimension, 
-        "reward_scaling": 1e-4,
         "k_eig": K_EIG   # <--- pass K down to the environment
         }
 

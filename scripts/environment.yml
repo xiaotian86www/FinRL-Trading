@@ -1,0 +1,101 @@
+# conda env for FinRL-Trading (base strategy backtests + RL branch)
+# Recreate:
+#   conda env create -f scripts/environment.yml
+# Note: torch comes from the PyTorch CPU wheel index; the "+cpu" local
+# version only resolves when that index is used (see --extra-index-url).
+name: finrl
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cpu
+      - absl-py==2.5.1
+      - annotated-types==0.8.0
+      - beautifulsoup4==4.15.0
+      - bt==1.4.1
+      - certifi==2026.11.20
+      - cffi==2.1.1
+      - charset-normalizer==3.5.3
+      - clarabel==0.11.1
+      - cloudpickle==3.1.3
+      - colorama==0.4.6
+      - contourpy==1.3.3
+      - curl_cffi==0.17.0
+      - cvxpy==1.9.4
+      - cycler==0.12.1
+      - decorator==5.3.2
+      - exchange_calendars==4.13.4
+      - Farama-Notifications==0.0.6
+      - ffn==1.4.1
+      - filelock==4.2.4
+      - FinRL @ git+https://github.com/xiaotian86www/FinRL.git@3543f2f2e4336d05e361db7f31aa3390de6c1722
+      - wrds==3.1.6
+      - selenium==4.54.0
+      - webdriver-manager==4.1.2
+      - fonttools==4.69.1
+      - fsspec==2026.9.0
+      - grpcio==1.86.0
+      - gymnasium==1.4.0
+      - highspy==1.16.1
+      - idna==3.21
+      - Jinja2==3.1.6
+      - joblib==1.6.0
+      - kiwisolver==1.5.1
+      - korean_lunar_calendar==0.4.0
+      - lightgbm==4.7.0
+      - lxml==6.2.1
+      - Markdown==3.11.4
+      - MarkupSafe==3.0.3
+      - matplotlib==3.11.2
+      - mpmath==1.3.0
+      - narwhals==2.30.0
+      - networkx==3.6.1
+      - numpy==2.4.6
+      - osqp==1.1.3
+      - packaging==26.3
+      - pandas==3.1.2
+      - pandas_market_calendars==5.7.1
+      - peewee==4.5.3
+      - pillow==13.0.0
+      - platformdirs==4.14.9
+      - protobuf==7.36.2
+      - pycparser==3.12
+      - pydantic==2.14.4
+      - pydantic_core==2.50.5
+      - pydantic-settings==2.16.4
+      - pyluach==2.3.0
+      - pyparsing==3.3.3
+      - pyportfolioopt==1.6.0
+      - PyPrind==2.11.3
+      - python-dateutil==4.0.0
+      - python-dotenv==1.2.4
+      - pytz==2026.6
+      - PyYAML==6.0.4
+      - qdldl==0.1.9.post1
+      - requests==2.34.2
+      - scikit-base==0.13.2
+      - scikit-learn==1.9.1
+      - scipy==1.17.1
+      - scs==3.3.2
+      - soupsieve==4.1.4
+      - sparsediffpy==0.10.0
+      - stable_baselines3==2.9.2
+      - stockstats==0.6.14
+      - sympy==1.14.0
+      - tabulate==0.10.0
+      - tensorboard==2.22.0
+      - tensorboard-data-server==0.7.2
+      - threadpoolctl==3.8.0
+      - toolz==1.2.0
+      - torch==2.15.0+cpu
+      - tqdm==4.70.1
+      - typing_extensions==4.16.0
+      - typing-inspection==0.4.5
+      - tzdata==2026.6
+      - urllib3==2.8.0
+      - websockets==17.4
+      - Werkzeug==3.1.9
+      - xgboost==3.2.0
+      - yfinance==1.8.0

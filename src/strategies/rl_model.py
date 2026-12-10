@@ -23,7 +23,7 @@ from sklearn.ensemble import AdaBoostRegressor
 from sklearn.model_selection import TimeSeriesSplit, GridSearchCV,RandomizedSearchCV
 
 from finrl.agents.stablebaselines3.models import DRLAgent
-from finrl.meta.env_portfolio_allocation.env_portfolio import StockPortfolioEnv
+from portfolio_env import StockPortfolioEnv
 from finrl.meta.preprocessor.preprocessors import data_split
 from xgboost import XGBRegressor
 from lightgbm import LGBMRegressor
@@ -223,8 +223,7 @@ def evaluate_model(model, X_test, y_test):
 
 
 def append_return_table(df_predict, unique_datetime, y_trade_return, trade_tic, current_index):
-    tmp_table = pd.DataFrame(columns=trade_tic)
-    tmp_table = tmp_table.append(pd.Series(y_trade_return, index=trade_tic), ignore_index=True)
+    tmp_table = pd.DataFrame([y_trade_return], columns=trade_tic)
     df_predict.loc[unique_datetime[current_index]][tmp_table.columns] = tmp_table.loc[0]
 
 # remove td3 and sac model
@@ -427,7 +426,7 @@ def calculate_portfolio_return(daily_return,trade_date_plus1,long_dict,frequency
         long_daily_return = long_tic_return_daily 
         df_temp = long_daily_return.mean(axis=1)
         df_temp = pd.DataFrame(df_temp, columns=['daily_return'])
-        df_portfolio_return = df_portfolio_return.append(df_temp)
+        df_portfolio_return = pd.concat([df_portfolio_return, df_temp])
     return df_portfolio_return    
 
 def calculate_portfolio_quarterly_return(quarterly_return,trade_date_plus1,long_dict):
@@ -443,7 +442,7 @@ def calculate_portfolio_quarterly_return(quarterly_return,trade_date_plus1,long_
 
         df_temp = long_tic_return.mean(axis=1)
         df_temp = pd.DataFrame(df_temp, columns=['portfolio_return'])
-        df_portfolio_return = df_portfolio_return.append(df_temp)
+        df_portfolio_return = pd.concat([df_portfolio_return, df_temp])
     return df_portfolio_return    
 
 def long_only_strategy_daily(df_predict_return, daily_return, trade_month_plus1, top_quantile_threshold=0.75):
@@ -474,7 +473,7 @@ def long_only_strategy_daily(df_predict_return, daily_return, trade_month_plus1,
         long_daily_return = long_tic_return_daily * long_normalize_weight
         df_temp = long_daily_return.sum(axis=1)
         df_temp = pd.DataFrame(df_temp, columns=['daily_return'])
-        df_portfolio_return_daily = df_portfolio_return_daily.append(df_temp)
+        df_portfolio_return_daily = pd.concat([df_portfolio_return_daily, df_temp])
 
         # for short only
         # short_normalize_weight=short_dict[trade_month[i]]/sum(short_dict[trade_month[i]].values)

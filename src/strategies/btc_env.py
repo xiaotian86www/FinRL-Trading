@@ -1,12 +1,12 @@
 """Single-asset (BTC-USDT spot) position-sizing Gym environment.
 
 The agent chooses a target fraction of equity to hold in BTC for the next
-daily bar.  The remaining fraction stays in cash (USDT).  This is the smallest
+bar.  The remaining fraction stays in cash (USDT).  This is the smallest
 honest spot model: long-only, no leverage, no shorting, fees charged on traded
 notional.
 
 Observation (1-D float32):
-    window * n_features past daily features (oldest first) + current weight
+    window * n_features past features (oldest first) + current weight
 
 Reward:
     log1p(net_return) * reward_scaling, where
@@ -30,6 +30,7 @@ import pandas as pd
 from gymnasium import Env, spaces
 
 TRADING_DAYS = 365  # crypto trades every day; used for annualisation only
+MINUTES_PER_DAY = 1440
 
 
 def _ema(series: pd.Series, span: int) -> pd.Series:
@@ -47,7 +48,7 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-FEATURE_COLUMNS = [
+DAILY_FEATURE_COLUMNS = [
     "ret1",
     "ret5",
     "ret20",
@@ -63,8 +64,61 @@ FEATURE_COLUMNS = [
     "dow_cos",
 ]
 
+# Intraday features are anchored to wall-clock horizons (1h / 4h / 1d / 5d)
+# instead of raw bar counts, so the same observation means the same thing at
+# any bar size.  Time-of-day is included because crypto has a strong
+# session/Asia-Europe-US rhythm that a day-of-week code alone cannot express.
+INTRADAY_FEATURE_COLUMNS = [
+    "ret1",
+    "ret1h",
+    "ret4h",
+    "ret1d",
+    "vol1d",
+    "rsi14",
+    "macd_hist",
+    "bb_pctb",
+    "atr14",
+    "vol_z",
+    "trend5d",
+    "dd1d",
+    "tod_sin",
+    "tod_cos",
+    "dow_sin",
+    "dow_cos",
+]
 
-def build_features(frame: pd.DataFrame) -> pd.DataFrame:
+# Backwards-compatible alias: the daily feature set is the default.
+FEATURE_COLUMNS = DAILY_FEATURE_COLUMNS
+
+
+def periods_per_year(bar_minutes: int = 1440) -> int:
+    """Number of bars in a 365-day crypto year for the given bar size."""
+    if bar_minutes <= 0 or MINUTES_PER_DAY % bar_minutes != 0:
+        raise ValueError(f"bar_minutes must divide {MINUTES_PER_DAY}, got {bar_minutes}")
+    return int(round(TRADING_DAYS * MINUTES_PER_DAY / bar_minutes))
+
+
+def feature_columns(bar_minutes: int = 1440) -> list[str]:
+    """Feature set matching a bar size (daily for >= 1 day, intraday otherwise)."""
+    if bar_minutes >= MINUTES_PER_DAY:
+        return list(DAILY_FEATURE_COLUMNS)
+    periods_per_year(bar_minutes)  # validate the bar size
+    return list(INTRADAY_FEATURE_COLUMNS)
+
+
+def build_features(frame: pd.DataFrame, bar_minutes: int = 1440) -> pd.DataFrame:
+    """Attach causal features for the configured bar size.
+
+    bar_minutes=1440 keeps the original daily feature set; smaller values use
+    wall-clock intraday horizons.  Only bars up to and including each row are
+    used.
+    """
+    if bar_minutes >= MINUTES_PER_DAY:
+        return _build_daily_features(frame)
+    return _build_intraday_features(frame, int(bar_minutes))
+
+
+def _build_daily_features(frame: pd.DataFrame) -> pd.DataFrame:
     """Attach causal daily features to an OHLCV frame.
 
     Parameters
@@ -126,7 +180,70 @@ def build_features(frame: pd.DataFrame) -> pd.DataFrame:
     df["dow_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
     df["dow_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
 
-    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURE_COLUMNS + ["close"])
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=DAILY_FEATURE_COLUMNS + ["close"])
+    return df.reset_index(drop=True)
+
+
+def _build_intraday_features(frame: pd.DataFrame, bar_minutes: int) -> pd.DataFrame:
+    """Causal features for sub-daily bars, using wall-clock horizons."""
+    required = {"date", "close", "volume", "high", "low"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"frame is missing columns: {sorted(missing)}")
+    bars_per_day = int(round(MINUTES_PER_DAY / bar_minutes))
+    bars_per_hour = max(1, int(round(60 / bar_minutes)))
+    ppy = periods_per_year(bar_minutes)
+
+    df = frame.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    if (df["close"] <= 0).any():
+        raise ValueError("close must be strictly positive")
+
+    close = df["close"].astype(float)
+    log_close = np.log(close)
+    ret1 = log_close.diff()
+    df["ret1"] = ret1
+    df["ret1h"] = log_close.diff(bars_per_hour)
+    df["ret4h"] = log_close.diff(4 * bars_per_hour)
+    df["ret1d"] = log_close.diff(bars_per_day)
+    df["vol1d"] = ret1.rolling(bars_per_day, min_periods=bars_per_day).std() * np.sqrt(ppy)
+
+    df["rsi14"] = (_rsi(close, 14) - 50.0) / 50.0
+    macd = _ema(close, 12) - _ema(close, 26)
+    signal = _ema(macd, 9)
+    df["macd_hist"] = (macd - signal) / close * 100.0
+
+    mid = close.rolling(20, min_periods=20).mean()
+    std = close.rolling(20, min_periods=20).std()
+    upper = mid + 2.0 * std
+    lower = mid - 2.0 * std
+    df["bb_pctb"] = ((close - lower) / (upper - lower).replace(0.0, np.nan) - 0.5).clip(-0.5, 0.5)
+
+    prev_close = close.shift(1)
+    true_range = pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    df["atr14"] = true_range.rolling(14, min_periods=14).mean() / close * 100.0
+
+    log_volume = np.log1p(df["volume"].astype(float))
+    vol_mean = log_volume.rolling(bars_per_day, min_periods=bars_per_day).mean()
+    vol_std = log_volume.rolling(bars_per_day, min_periods=bars_per_day).std()
+    df["vol_z"] = ((log_volume - vol_mean) / vol_std.replace(0.0, np.nan)).clip(-5.0, 5.0)
+
+    df["trend5d"] = (close / close.rolling(5 * bars_per_day, min_periods=5 * bars_per_day).mean() - 1.0) * 100.0
+    df["dd1d"] = (close / close.rolling(bars_per_day, min_periods=bars_per_day).max() - 1.0) * 100.0
+
+    minutes = df["date"].dt.hour * 60.0 + df["date"].dt.minute + df["date"].dt.second / 60.0
+    tod = 2.0 * np.pi * minutes / MINUTES_PER_DAY
+    df["tod_sin"] = np.sin(tod)
+    df["tod_cos"] = np.cos(tod)
+    dow = df["date"].dt.dayofweek.astype(float)
+    df["dow_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
+    df["dow_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
+
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=INTRADAY_FEATURE_COLUMNS + ["close"])
     return df.reset_index(drop=True)
 
 
@@ -162,6 +279,14 @@ class FeatureScaler:
         return {"columns": self.columns, "mean": self.mean, "std": self.std}
 
 
+def _format_bar_date(value) -> str:
+    """Bar timestamp as text; daily bars keep the date-only form."""
+    stamp = pd.Timestamp(value)
+    if stamp.hour or stamp.minute or stamp.second:
+        return stamp.strftime("%Y-%m-%d %H:%M:%S")
+    return stamp.date().isoformat()
+
+
 class BTCPositionEnv(Env):
     """Long-only BTC position sizing with fees.
 
@@ -193,6 +318,8 @@ class BTCPositionEnv(Env):
         episode_length: int | None = None,
         feature_cols: list[str] | None = None,
         action_smoothing: float = 1.0,
+        rebalance_threshold: float = 0.0,
+        decision_interval: int = 1,
     ):
         super().__init__()
         if df is None or len(df) == 0:
@@ -214,6 +341,15 @@ class BTCPositionEnv(Env):
         if not 0.0 < action_smoothing <= 1.0:
             raise ValueError("action_smoothing must be in (0, 1]")
         self.action_smoothing = float(action_smoothing)
+        # Intraday books are not rebalanced for tiny weight deviations:
+        # without a deadband, policy noise alone can burn the fee budget.
+        if not 0.0 <= rebalance_threshold < 1.0:
+            raise ValueError("rebalance_threshold must be in [0, 1)")
+        self.rebalance_threshold = float(rebalance_threshold)
+        if int(decision_interval) < 1:
+            raise ValueError("decision_interval must be >= 1")
+        self.decision_interval = int(decision_interval)
+        self._steps_since_decision = self.decision_interval
 
         self.df = df.reset_index(drop=True).copy()
         missing = set(self.feature_cols + ["date", "close"]) - set(self.df.columns)
@@ -245,6 +381,7 @@ class BTCPositionEnv(Env):
 
         self.t = self.start_t
         self.episode_t0 = self.start_t
+        self._steps_since_decision = self.decision_interval
         self.equity = self.initial_cash
         self.weight = 0.0
         self.returns: list[float] = []
@@ -273,6 +410,8 @@ class BTCPositionEnv(Env):
         else:
             self.t = self.start_t
         self.episode_t0 = self.t
+        # A reset opens a new book, so the first step is a decision bar again.
+        self._steps_since_decision = self.decision_interval
         self.equity = self.initial_cash
         self.weight = 0.0
         self.returns = []
@@ -289,15 +428,30 @@ class BTCPositionEnv(Env):
         target = float(np.asarray(action, dtype=float).reshape(-1)[0])
         if not np.isfinite(target):
             raise ValueError("action contains NaN/inf")
-        target = float(np.clip(target, 0.0, 1.0))
-        # Execution constraint: only move a fraction of the way to the requested
-        # weight each day, which caps turnover and fee drag.
-        target = float(self.weight + self.action_smoothing * (target - self.weight))
+        desired = float(np.clip(target, 0.0, 1.0))
 
         r_next = self.close[self.t + 1] / self.close[self.t] - 1.0
         w_prev = self.weight
         denominator = 1.0 + w_prev * r_next
         w_drift = w_prev * (1.0 + r_next) / denominator if denominator > 0 else w_prev
+        # Execution constraint: move only a fraction of the way to the requested
+        # weight each bar, which caps turnover and fee drag.
+        # Trade only every decision_interval bars; between decisions the
+        # position drifts with the market and incurs no fee. At 15m this is
+        # the main lever against fee drag, because 10bps per leg dwarfs the
+        # per-bar edge.
+        self._steps_since_decision += 1
+        if self._steps_since_decision >= self.decision_interval:
+            self._steps_since_decision = 0
+            # No-trade band: ignore small requested changes so policy noise
+            # does not generate a fee. Compare with the request, not the
+            # smoothed target, otherwise smoothing would hide a full exit.
+            if abs(desired - w_drift) < self.rebalance_threshold:
+                target = float(w_drift)
+            else:
+                target = float(w_prev + self.action_smoothing * (desired - w_prev))
+        else:
+            target = float(w_drift)
         turnover = abs(target - w_drift)
         cost = self.fee * turnover
         gross = target * r_next
@@ -323,7 +477,7 @@ class BTCPositionEnv(Env):
         )
         reward = float(np.log1p(max(net, -0.999999)) * self.reward_scaling)
         info = {
-            "date": str(pd.Timestamp(self.dates[self.t]).date()),
+            "date": _format_bar_date(self.dates[self.t]),
             "equity": self.equity,
             "weight": target,
             "turnover": turnover,
@@ -339,13 +493,13 @@ class BTCPositionEnv(Env):
 
     # ------------------------------------------------------------- bookkeeping
     def history(self) -> pd.DataFrame:
-        """Per-step record of the last episode (dates are the return dates)."""
+        """Per-bar record of the last episode (dates are the return dates)."""
         return pd.DataFrame(
             {
                 "date": self.record_dates,
                 "equity": self.equities,
                 "weight": self.weights,
-                "daily_return": self.returns,
+                "bar_return": self.returns,
                 "gross_return": self.gross_returns,
                 "transaction_cost": self.costs,
                 "turnover": self.turnovers,

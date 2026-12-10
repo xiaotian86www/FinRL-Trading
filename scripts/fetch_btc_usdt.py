@@ -24,6 +24,15 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 BINANCE_KLINES = "https://api.binance.com/api/v3/klines"
 MS_PER_DAY = 86_400_000
+INTERVAL_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": MS_PER_DAY,
+}
 COLUMNS = [
     "open_time",
     "open",
@@ -45,8 +54,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--symbol", default="BTCUSDT")
     p.add_argument("--start", default="2017-08-17", help="first UTC date (inclusive)")
     p.add_argument("--end", default="", help="last UTC date (inclusive); default = today (UTC)")
-    p.add_argument("--interval", default="1d", choices=["1d"])
-    p.add_argument("--out", type=Path, default=ROOT / "data" / "crypto" / "BTCUSDT_1d.csv")
+    p.add_argument("--interval", default="1d", choices=sorted(INTERVAL_MS))
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="output CSV (default: data/crypto/<SYMBOL>_<interval>.csv)",
+    )
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--retries", type=int, default=4)
     return p.parse_args()
@@ -75,6 +89,7 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
     if start_ts >= end_ts:
         raise SystemExit(f"start must be before end: {start} >= {end}")
 
+    step_ms = INTERVAL_MS[interval]
     rows: list[list] = []
     cursor = start_ts
     while cursor <= end_ts:
@@ -93,14 +108,14 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
         if not batch:
             break
         rows.extend(batch)
-        next_cursor = int(batch[-1][0]) + MS_PER_DAY
+        next_cursor = int(batch[-1][0]) + step_ms
         if next_cursor <= cursor:  # defensive: never loop on a stuck cursor
             break
         cursor = next_cursor
         print(f"[fetch] {symbol}: {len(rows)} candles (up to {pd.to_datetime(batch[-1][0], unit='ms', utc=True).date()})")
         if len(batch) < 1000:
             break
-        time.sleep(0.25)  # stay well inside the public rate limit
+        time.sleep(0.2)  # stay well inside the public rate limit
 
     if not rows:
         raise SystemExit(f"no klines returned for {symbol} {start}..{end}")
@@ -109,7 +124,9 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
     frame = frame[
         ["open_time", "open", "high", "low", "close", "volume", "quote_volume", "trades"]
     ].copy()
-    frame["date"] = pd.to_datetime(frame["open_time"], unit="ms", utc=True).dt.tz_convert(None).dt.normalize()
+    frame["date"] = pd.to_datetime(frame["open_time"], unit="ms", utc=True).dt.tz_convert(None)
+    if interval == "1d":
+        frame["date"] = frame["date"].dt.normalize()
     for col in ["open", "high", "low", "close", "volume", "quote_volume"]:
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
     frame["trades"] = pd.to_numeric(frame["trades"], errors="coerce").astype("int64")
@@ -121,11 +138,11 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
         .reset_index(drop=True)
     )
     frame = frame[["date", "open", "high", "low", "close", "volume", "quote_volume", "trades"]]
-    validate(frame)
+    validate(frame, interval)
     return frame
 
 
-def validate(frame: pd.DataFrame) -> None:
+def validate(frame: pd.DataFrame, interval: str = "1d") -> None:
     if frame.empty:
         raise SystemExit("empty kline frame")
     if not frame["date"].is_monotonic_increasing:
@@ -135,11 +152,23 @@ def validate(frame: pd.DataFrame) -> None:
     bad = frame[(frame["close"] <= 0) | (frame["high"] < frame["low"])]
     if not bad.empty:
         raise SystemExit(f"invalid OHLC rows: {bad.head(3).to_dict('records')}")
-    gaps = frame["date"].diff().dt.days.dropna()
-    if (gaps > 3).any():
-        # Binance spot has no scheduled closures; a >3 day hole means missing pages.
-        holes = frame.loc[gaps[gaps > 3].index, "date"]
-        raise SystemExit(f"gaps larger than 3 days at {holes.head(3).dt.date.tolist()}")
+    if interval == "1d":
+        gaps = frame["date"].diff().dt.days.dropna()
+        max_gap, gap_label = 3, "3 days"
+    else:
+        step = INTERVAL_MS[interval]
+        gaps_ms = frame["date"].diff().dt.total_seconds().mul(1000).dropna()
+        # Binance had real exchange outages in 2017-2018; allow up to 3 days
+        # but surface every hole longer than 10 bars for the report.
+        soft = gaps_ms[gaps_ms > 10 * step]
+        if not soft.empty:
+            print(f"[fetch] warning: {len(soft)} gaps > 10 x {interval} (exchange outages): "
+                  f"{frame.loc[soft.index, 'date'].head(5).tolist()}")
+        gaps, max_gap, gap_label = gaps_ms, 3 * MS_PER_DAY, "3 days"
+    if (gaps > max_gap).any():
+        # A multi-day hole means missing pages rather than a short outage.
+        holes = frame.loc[gaps[gaps > max_gap].index, "date"]
+        raise SystemExit(f"gaps larger than {gap_label} at {holes.head(3).tolist()}")
 
 
 def main() -> int:
@@ -147,14 +176,16 @@ def main() -> int:
     end = args.end or pd.Timestamp.utcnow().strftime("%Y-%m-%d")
     frame = fetch_klines(args.symbol, args.start, end, args.interval, args.timeout, args.retries)
 
-    out = args.out if args.out.is_absolute() else ROOT / args.out
+    out = args.out or (ROOT / "data" / "crypto" / f"{args.symbol.upper()}_{args.interval}.csv")
+    if not out.is_absolute():
+        out = ROOT / out
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".csv.tmp")
-    frame.to_csv(tmp, index=False, date_format="%Y-%m-%d")
+    frame.to_csv(tmp, index=False, date_format="%Y-%m-%d %H:%M:%S")
     tmp.replace(out)
     print(
         f"[fetch] saved {len(frame)} rows to {out}: "
-        f"{frame['date'].iloc[0].date()} .. {frame['date'].iloc[-1].date()}, "
+        f"{frame['date'].iloc[0]} .. {frame['date'].iloc[-1]}, "
         f"last close={frame['close'].iloc[-1]:,.2f}"
     )
     return 0

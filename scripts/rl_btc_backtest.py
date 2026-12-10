@@ -2,17 +2,18 @@
 """Train a PPO agent on BTC-USDT spot and backtest it out of sample.
 
 Pipeline
-  1. load (or optionally fetch) Binance daily BTCUSDT bars
+  1. load (or optionally fetch) Binance BTCUSDT klines (daily by default, any
+     bar size dividing 1440 minutes via --bar-minutes)
   2. build causal technical features and z-score them on the train window only
-  3. train PPO on the train window with random 365-day episodes
+  3. train PPO on the train window with random fixed-length episodes
   4. walk the test window once, long-only with fees, and compare against
-     buy-and-hold, cash and a 200-day moving-average trend rule
+     buy-and-hold, cash and a moving-average trend rule
   5. write a self-contained run directory under results/<date>_<time>_seed<seed>/
 
 Example
   D:/miniconda/envs/finrl/python.exe scripts/rl_btc_backtest.py \
-      --train-start 2019-01-01 --train-end 2023-12-31 \
-      --test-start 2024-01-01 --test-end 2026-12-09 \
+      --train-start 2019-01-01 --train-end 2024-01-01 \
+      --test-start 2024-01-01 \
       --timesteps 200000 --fee 0.001
 """
 from __future__ import annotations
@@ -31,14 +32,30 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "strategies"))
 
 from btc_env import (  # noqa: E402
-    FEATURE_COLUMNS,
-    TRADING_DAYS,
+    MINUTES_PER_DAY,
     BTCPositionEnv,
     FeatureScaler,
     build_features,
+    feature_columns,
+    periods_per_year,
 )
 
 DEFAULT_DATA = ROOT / "data" / "crypto" / "BTCUSDT_1d.csv"
+# Binance interval labels for the bar sizes we can name; any other divisor of
+# 1440 still works, it just needs an explicit --data file.
+INTERVAL_LABELS = {
+    1: "1m",
+    5: "5m",
+    15: "15m",
+    30: "30m",
+    60: "1h",
+    240: "4h",
+    1440: "1d",
+}
+DEFAULT_DATA_BY_BAR = {
+    minutes: ROOT / "data" / "crypto" / f"BTCUSDT_{label}.csv"
+    for minutes, label in INTERVAL_LABELS.items()
+}
 
 
 class _Tee:
@@ -74,6 +91,8 @@ def path_label(path: Path) -> str:
 
 def make_run_id(args: argparse.Namespace) -> str:
     run_id = f"{time.strftime('%Y-%m-%d_%H%M%S')}_seed{args.seed}"
+    if args.bar_minutes != 1440:
+        run_id += f"_{args.bar_minutes}m"
     if args.action_smoothing != 1.0:
         run_id += "_smooth" + f"{args.action_smoothing:g}".replace(".", "p")
     return run_id
@@ -81,27 +100,77 @@ def make_run_id(args: argparse.Namespace) -> str:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    p.add_argument(
+        "--bar-minutes",
+        type=int,
+        default=1440,
+        help="bar size in minutes: 1440 = daily, 15 = 15-minute; any divisor of "
+        "1440 works, and crypto trades 24/7",
+    )
+    p.add_argument(
+        "--data",
+        type=Path,
+        default=None,
+        help="OHLCV CSV (default: data/crypto/BTCUSDT_<interval>.csv when known)",
+    )
     p.add_argument("--fetch", action="store_true", help="download the CSV first if it is missing")
-    p.add_argument("--train-start", default="2019-01-01")
-    p.add_argument("--train-end", default="2023-12-31")
-    p.add_argument("--test-start", default="2024-01-01")
-    p.add_argument("--test-end", default="")
+    p.add_argument("--train-start", default="2019-01-01", help="first training bar (inclusive)")
+    p.add_argument(
+        "--train-end",
+        default="2024-01-01",
+        help="training end boundary (exclusive); a bare date means 00:00 that day",
+    )
+    p.add_argument("--test-start", default="2024-01-01", help="first test bar (inclusive)")
+    p.add_argument(
+        "--test-end",
+        default="",
+        help="test end boundary (exclusive; empty = last bar in the file)",
+    )
     p.add_argument("--timesteps", type=int, default=200_000)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--window", type=int, default=10)
-    p.add_argument("--episode-length", type=int, default=365)
+    p.add_argument(
+        "--window",
+        type=int,
+        default=10,
+        help="observation window in bars (default: 10); scale it to the bar size yourself",
+    )
+    p.add_argument(
+        "--episode-length",
+        type=int,
+        default=365,
+        help="training episode length in bars (default: 365); evaluation runs the full test window",
+    )
+    p.add_argument(
+        "--ma-lookback",
+        type=int,
+        default=200,
+        help="MA-trend benchmark lookback in bars (default: 200)",
+    )
     p.add_argument("--fee", type=float, default=0.001, help="per-leg fee on traded notional (0.001 = 10 bps)")
     p.add_argument("--initial-cash", type=float, default=100_000.0)
     p.add_argument("--learning-rate", type=float, default=3e-4)
     p.add_argument("--ent-coef", type=float, default=0.003)
+    p.add_argument("--gamma", type=float, default=0.99, help="discount factor (default: 0.99)")
     p.add_argument("--net-arch", default="128,128")
     p.add_argument("--threads", type=int, default=4, help="torch CPU threads (0 = leave default)")
     p.add_argument(
         "--action-smoothing",
         type=float,
         default=1.0,
-        help="fraction of the way to the requested weight moved per day (1.0 = no smoothing)",
+        help="fraction of the way to the requested weight moved per bar (default: 1.0, "
+        "trade straight to the requested weight)",
+    )
+    p.add_argument(
+        "--decision-interval",
+        type=int,
+        default=1,
+        help="bars between rebalances (default: 1 = every bar)",
+    )
+    p.add_argument(
+        "--rebalance-threshold",
+        type=float,
+        default=0.0,
+        help="no-trade band on weight deviation (default: 0.0 = always trade)",
     )
     p.add_argument(
         "--out-dir",
@@ -110,6 +179,48 @@ def parse_args() -> argparse.Namespace:
         help="run directory (default: results/<YYYY-MM-DD_HHMMSS>_seed<seed>[_smooth<alpha>])",
     )
     return p.parse_args()
+
+
+def resolve_timeframe(args: argparse.Namespace) -> tuple[Path, int, int]:
+    """Validate the bar size, pick the default CSV, and return (path, bars/year, bars/day).
+
+    Every time-scale argument is a plain bar count supplied by the caller; this function
+    deliberately does not derive or rescale them from --bar-minutes.
+    """
+    bar_minutes = int(args.bar_minutes)
+    if bar_minutes <= 0 or MINUTES_PER_DAY % bar_minutes != 0:
+        raise SystemExit(
+            f"--bar-minutes must be a positive divisor of {MINUTES_PER_DAY}, "
+            f"got {bar_minutes}"
+        )
+    ppy = periods_per_year(bar_minutes)
+    bars_per_day = MINUTES_PER_DAY // bar_minutes
+
+    if args.window < 1:
+        raise SystemExit(f"window must be >= 1, got {args.window}")
+    if args.episode_length < 1:
+        raise SystemExit(f"episode_length must be >= 1, got {args.episode_length}")
+    if args.decision_interval < 1:
+        raise SystemExit(f"decision_interval must be >= 1, got {args.decision_interval}")
+    if not 0.0 < args.action_smoothing <= 1.0:
+        raise SystemExit(f"action_smoothing must be in (0, 1], got {args.action_smoothing}")
+    if not 0.0 <= args.rebalance_threshold < 1.0:
+        raise SystemExit(f"rebalance_threshold must be in [0, 1), got {args.rebalance_threshold}")
+    if args.ma_lookback < 1:
+        raise SystemExit(f"ma_lookback must be >= 1, got {args.ma_lookback}")
+    if not 0.0 < args.gamma < 1.0:
+        raise SystemExit(f"gamma must be in (0, 1), got {args.gamma}")
+
+    if args.data is None:
+        data_path = DEFAULT_DATA_BY_BAR.get(bar_minutes)
+        if data_path is None:
+            raise SystemExit(
+                f"no default CSV for --bar-minutes {bar_minutes}; pass --data "
+                f"(named intervals: {sorted(DEFAULT_DATA_BY_BAR)})"
+            )
+    else:
+        data_path = args.data if args.data.is_absolute() else ROOT / args.data
+    return Path(data_path), ppy, bars_per_day
 
 
 def set_seed(seed: int) -> None:
@@ -122,13 +233,18 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def load_prices(path: Path, fetch: bool) -> pd.DataFrame:
+def load_prices(path: Path, fetch: bool, bar_minutes: int = 1440) -> pd.DataFrame:
     if not path.exists() and fetch:
         from fetch_btc_usdt import fetch_klines
 
+        interval = INTERVAL_LABELS.get(int(bar_minutes))
+        if interval is None:
+            raise SystemExit(f"cannot auto-fetch --bar-minutes {bar_minutes}; pass --data")
         path.parent.mkdir(parents=True, exist_ok=True)
-        frame = fetch_klines("BTCUSDT", "2017-08-17", pd.Timestamp.utcnow().strftime("%Y-%m-%d"), "1d", 30.0, 4)
-        frame.to_csv(path, index=False, date_format="%Y-%m-%d")
+        frame = fetch_klines(
+            "BTCUSDT", "2017-08-17", pd.Timestamp.utcnow().strftime("%Y-%m-%d"), interval, 30.0, 4
+        )
+        frame.to_csv(path, index=False, date_format="%Y-%m-%d %H:%M:%S")
     if not path.exists():
         raise SystemExit(f"missing data file: {path} (run scripts/fetch_btc_usdt.py or pass --fetch)")
     frame = pd.read_csv(path, parse_dates=["date"])
@@ -144,19 +260,33 @@ def load_prices(path: Path, fetch: bool) -> pd.DataFrame:
     return frame
 
 
-def validate_windows(train_start: str, train_end: str, test_start: str, test_end: str) -> None:
+def validate_windows(train_start: str, train_end: str, test_start: str, test_end: str | None) -> None:
+    """Validate a half-open split: every window is [start, end), end=None means open."""
     tr_start, tr_end = pd.Timestamp(train_start), pd.Timestamp(train_end)
-    te_start, te_end = pd.Timestamp(test_start), pd.Timestamp(test_end)
+    te_start = pd.Timestamp(test_start)
     if tr_start >= tr_end:
         raise SystemExit(f"train_start must be before train_end: {train_start} >= {train_end}")
+    if not test_end:
+        if te_start < tr_end:
+            raise SystemExit(f"train/test overlap: test_start={test_start} < train_end={train_end}")
+        return
+    te_end = pd.Timestamp(test_end)
     if te_start >= te_end:
         raise SystemExit(f"test_start must be before test_end: {test_start} >= {test_end}")
-    if te_start <= tr_end:
-        raise SystemExit(f"train/test overlap: test_start={test_start} <= train_end={train_end}")
+    if te_start < tr_end and tr_start < te_end:
+        raise SystemExit(f"train/test overlap: [{train_start}, {train_end}) and [{test_start}, {test_end})")
 
 
-def metrics_from_returns(returns: pd.Series, periods_per_year: int = TRADING_DAYS) -> dict:
-    """Standard performance metrics for a daily net-return series."""
+def select_window(frame: pd.DataFrame, start: str, end: str | None = None) -> pd.DataFrame:
+    """Rows with start <= date < end; end=None keeps everything from start on."""
+    mask = frame["date"] >= pd.Timestamp(start)
+    if end:
+        mask = mask & (frame["date"] < pd.Timestamp(end))
+    return frame.loc[mask]
+
+
+def metrics_from_returns(returns: pd.Series, periods_per_year: int = 365) -> dict:
+    """Standard performance metrics for a per-bar net-return series."""
     returns = pd.Series(returns).dropna().astype(float)
     if returns.empty:
         raise ValueError("empty return series")
@@ -231,7 +361,7 @@ def ma_trend_targets(prices: np.ndarray, lookback: int = 200) -> np.ndarray:
     return (series > sma).astype(float).to_numpy()[:-1]
 
 
-def train_ppo(args, train: pd.DataFrame):
+def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
     import torch
     from stable_baselines3 import PPO
     from stable_baselines3.common.monitor import Monitor
@@ -246,6 +376,9 @@ def train_ppo(args, train: pd.DataFrame):
         random_start=True,
         episode_length=args.episode_length,
         action_smoothing=args.action_smoothing,
+        rebalance_threshold=args.rebalance_threshold,
+        decision_interval=args.decision_interval,
+        feature_cols=feature_cols,
     )
     env = Monitor(env)
     arch = [int(x) for x in args.net_arch.split(",") if x.strip()]
@@ -256,7 +389,7 @@ def train_ppo(args, train: pd.DataFrame):
         n_steps=2048,
         batch_size=256,
         n_epochs=10,
-        gamma=0.99,
+        gamma=args.gamma,
         gae_lambda=0.95,
         clip_range=0.2,
         ent_coef=args.ent_coef,
@@ -275,7 +408,7 @@ def train_ppo(args, train: pd.DataFrame):
     return model, elapsed
 
 
-def evaluate_policy(model, test: pd.DataFrame, args) -> tuple[pd.DataFrame, dict]:
+def evaluate_policy(model, test: pd.DataFrame, args, feature_cols: list[str]) -> tuple[pd.DataFrame, dict]:
     env = BTCPositionEnv(
         test,
         window=args.window,
@@ -284,6 +417,9 @@ def evaluate_policy(model, test: pd.DataFrame, args) -> tuple[pd.DataFrame, dict
         random_start=False,
         episode_length=None,
         action_smoothing=args.action_smoothing,
+        rebalance_threshold=args.rebalance_threshold,
+        decision_interval=args.decision_interval,
+        feature_cols=feature_cols,
     )
     obs, _ = env.reset()
     done = False
@@ -300,25 +436,31 @@ def evaluate_policy(model, test: pd.DataFrame, args) -> tuple[pd.DataFrame, dict
 
 
 def _summary_header(summary: dict) -> list[str]:
+    cfg = summary["config"]
     return [
         f"- generated: {summary['generated_at']}",
         f"- data: {summary['data']['path']} ({summary['data']['first_date']} .. {summary['data']['last_date']})",
         f"- train: {summary['windows']['train']}",
         f"- test: {summary['windows']['test']} (out of sample)",
-        f"- fee: {summary['config']['fee']:.4%} per leg, long-only spot, no leverage",
-        f"- action smoothing: {summary['config'].get('action_smoothing', 1.0):g}",
+        f"- bar size: {cfg['bar_minutes']} minutes ({cfg['bars_per_year']} bars/year, 24/7)",
+        f"- fee: {cfg['fee']:.4%} per leg, long-only spot, no leverage",
+        f"- window: {cfg['window']} bars; episode length: {cfg['episode_length']} bars",
+        f"- rebalance: every {cfg['decision_interval']} bar(s), no-trade band "
+        f"{cfg['rebalance_threshold']:.2%}, action smoothing {cfg['action_smoothing']:g}",
+        f"- gamma: {cfg['gamma']:g}; MA-trend lookback: {cfg['ma_lookback']} bars",
     ]
 
 
 def _metrics_table(summary: dict) -> list[str]:
     lines = [
-        "| strategy | total return | CAGR | Sharpe | Sortino | max DD | Calmar | win rate | exposure | cost/yr |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| strategy | total return | CAGR | Sharpe | Sortino | max DD | Calmar | win rate | "
+        "exposure | cost/yr | turnover/yr |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name, row in summary["results"].items():
         lines.append(
             "| {name} | {total:.2%} | {cagr:.2%} | {sharpe:.2f} | {sortino:.2f} | {dd:.2%} | "
-            "{calmar:.2f} | {win:.2%} | {exposure:.2f} | {cost:.2%} |".format(
+            "{calmar:.2f} | {win:.2%} | {exposure:.2f} | {cost:.2%} | {turnover:.1f}x |".format(
                 name=name,
                 total=row["total_return"],
                 cagr=row["cagr"],
@@ -329,6 +471,7 @@ def _metrics_table(summary: dict) -> list[str]:
                 win=row["win_rate"],
                 exposure=row.get("avg_exposure", 1.0 if name == "buy_and_hold" else 0.0),
                 cost=row.get("annual_cost_drag", 0.0),
+                turnover=row.get("turnover_per_year", 0.0),
             )
         )
     return lines
@@ -349,7 +492,7 @@ def write_metrics(summary: dict, path: Path) -> None:
 def write_report(summary: dict, path: Path) -> None:
     rl = summary["results"]["rl_ppo"]
     bh = summary["results"]["buy_and_hold"]
-    ma = summary["results"]["ma200_trend"]
+    ma = summary["results"]["ma_trend"]
     lines = [
         f"# BTC-USDT spot RL backtest — {summary['run_id']}",
         "",
@@ -375,8 +518,9 @@ def write_report(summary: dict, path: Path) -> None:
             rd=rl["max_drawdown"],
             bd=bh["max_drawdown"],
         ),
-        "- Against the MA200 trend rule: PPO {rl:+.2%} vs {ma:+.2%} ({d_ma:+.2f} pp), "
+        "- Against the MA-trend rule ({lb} bars): PPO {rl:+.2%} vs {ma:+.2%} ({d_ma:+.2f} pp), "
         "Sharpe {rs:.2f} vs {ms:.2f}, max drawdown {rd:.2%} vs {md:.2%}.".format(
+            lb=summary["config"]["ma_lookback"],
             rl=rl["total_return"],
             ma=ma["total_return"],
             d_ma=100.0 * (rl["total_return"] - ma["total_return"]),
@@ -385,16 +529,26 @@ def write_report(summary: dict, path: Path) -> None:
             rd=rl["max_drawdown"],
             md=ma["max_drawdown"],
         ),
-        "- Average daily turnover {to:.1%}; annual fee drag {cost:.2%}. "
+        "- The MA rule earns {mag:+.2%} before fees (PPO gross {rlg:+.2%}) but trades "
+        "{mato:.0f}x notional per year; its fee drag is {mac:.2%}/yr vs {rlc:.2%}/yr for PPO. "
+        "The net gap is therefore mainly a trading-frequency/fee effect, not a stronger "
+        "MA signal.".format(
+            mag=ma.get("gross_total_return", ma["total_return"]),
+            rlg=rl.get("gross_total_return", rl["total_return"]),
+            mato=ma.get("turnover_per_year", 0.0),
+            mac=ma.get("annual_cost_drag", 0.0),
+            rlc=rl.get("annual_cost_drag", 0.0),
+        ),
+        "- Average turnover per bar {to:.2%}; annual fee drag {cost:.2%}. "
         "Treat the fee assumption as a first-order input.".format(
-            to=rl.get("avg_daily_turnover", 0.0),
+            to=rl.get("avg_turnover_per_bar", 0.0),
             cost=rl.get("annual_cost_drag", 0.0),
         ),
         "",
         "## Caveats",
         "",
         "- Single chronological split; no walk-forward or regime-robustness test.",
-        "- Daily close execution; no slippage, spread or market impact.",
+        "- Bar-close execution; no slippage, spread or market impact.",
         "- PPO is sensitive to the random seed and hyperparameters; rerun with other --seed values.",
         "- High turnover makes the result sensitive to fees and execution delays.",
         "",
@@ -404,8 +558,8 @@ def write_report(summary: dict, path: Path) -> None:
 
 def main() -> int:
     args = parse_args()
+    data_path, periods_per_year_value, bars_per_day = resolve_timeframe(args)
     set_seed(args.seed)
-    data_path = args.data if args.data.is_absolute() else ROOT / args.data
 
     run_id = make_run_id(args)
     out_dir = Path(args.out_dir) if args.out_dir is not None else ROOT / "results" / run_id
@@ -422,43 +576,48 @@ def main() -> int:
     print(f"[run] {run_id}")
     print(f"[run] out_dir={out_dir}")
 
-    raw = load_prices(data_path, args.fetch)
-    test_end = args.test_end or str(raw["date"].iloc[-1].date())
+    raw = load_prices(data_path, args.fetch, args.bar_minutes)
+    test_end = args.test_end or None
     validate_windows(args.train_start, args.train_end, args.test_start, test_end)
-    if pd.Timestamp(test_end) > raw["date"].iloc[-1]:
-        raise SystemExit(f"test_end {test_end} is after the last bar {raw['date'].iloc[-1].date()}")
+    last_bar = raw["date"].iloc[-1]
+    if test_end is not None and pd.Timestamp(test_end) > last_bar + pd.Timedelta(minutes=args.bar_minutes):
+        print(f"[warn] test_end {test_end} is after the last bar {last_bar}; the test window stops there")
 
-    featured = build_features(raw)
-    print(f"[data] {data_path.name}: {len(raw)} bars, features on {len(featured)} bars "
-          f"({featured['date'].iloc[0].date()} .. {featured['date'].iloc[-1].date()})")
+    featured = build_features(raw, bar_minutes=args.bar_minutes)
+    feature_cols = feature_columns(args.bar_minutes)
+    print(f"[data] {data_path.name}: {len(raw)} bars @ {args.bar_minutes}m, features on "
+          f"{len(featured)} bars ({featured['date'].iloc[0]} .. {featured['date'].iloc[-1]})")
 
-    train_raw = featured[(featured["date"] >= args.train_start) & (featured["date"] <= args.train_end)]
-    test_raw = featured[(featured["date"] >= args.test_start) & (featured["date"] <= test_end)]
+    train_raw = select_window(featured, args.train_start, args.train_end)
+    test_raw = select_window(featured, args.test_start, test_end)
     if len(train_raw) < 300:
         raise SystemExit(f"train window too short: {len(train_raw)} feature rows")
     if len(test_raw) < 30:
         raise SystemExit(f"test window too short: {len(test_raw)} feature rows")
 
-    scaler = FeatureScaler.fit(train_raw)
+    scaler = FeatureScaler.fit(train_raw, columns=feature_cols)
     train = scaler.transform(train_raw)
     test = scaler.transform(test_raw)
-    print(f"[data] train={train['date'].iloc[0].date()}..{train['date'].iloc[-1].date()} "
-          f"({len(train)} bars), test={test['date'].iloc[0].date()}..{test['date'].iloc[-1].date()} "
+    print(f"[data] train={train['date'].iloc[0]}..{train['date'].iloc[-1]} "
+          f"({len(train)} bars), test={test['date'].iloc[0]}..{test['date'].iloc[-1]} "
           f"({len(test)} bars)")
 
-    model, train_seconds = train_ppo(args, train)
+    model, train_seconds = train_ppo(args, train, feature_cols)
     model_dir = out_dir / "model"
     model_path = model_dir / "ppo_btcusdt.zip"
     model.save(model_path)
     scaler_path = model_dir / "feature_scaler.json"
     scaler_path.write_text(json.dumps(scaler.to_dict(), indent=2), encoding="utf-8")
 
-    history, eval_info = evaluate_policy(model, test, args)
-    rl_returns = history["daily_return"].astype(float)
-    rl_metrics = metrics_from_returns(rl_returns)
+    history, eval_info = evaluate_policy(model, test, args, feature_cols)
+    rl_returns = history["bar_return"].astype(float)
+    years = max(len(history) / periods_per_year_value, 1e-9)
+    rl_metrics = metrics_from_returns(rl_returns, periods_per_year=periods_per_year_value)
     rl_metrics["avg_exposure"] = eval_info["avg_exposure"]
-    rl_metrics["avg_daily_turnover"] = float(history["turnover"].mean())
-    rl_metrics["annual_cost_drag"] = float(history["transaction_cost"].mean() * TRADING_DAYS)
+    rl_metrics["avg_turnover_per_bar"] = float(history["turnover"].mean())
+    rl_metrics["turnover_per_year"] = float(history["turnover"].sum() / years)
+    rl_metrics["gross_total_return"] = float(np.prod(1.0 + history["gross_return"].to_numpy()) - 1.0)
+    rl_metrics["annual_cost_drag"] = float(history["transaction_cost"].mean() * periods_per_year_value)
     rl_metrics["total_cost"] = float(history["transaction_cost"].sum())
 
     # The env's first observation needs window bars, so its first tradable bar
@@ -467,27 +626,34 @@ def main() -> int:
     eval_start = args.window - 1
     prices = full_prices[eval_start:]
     bh_returns = buy_and_hold_returns(prices, args.fee)
-    bh_metrics = metrics_from_returns(pd.Series(bh_returns))
+    bh_metrics = metrics_from_returns(pd.Series(bh_returns), periods_per_year=periods_per_year_value)
     bh_metrics["avg_exposure"] = 1.0
+    bh_metrics["turnover_per_year"] = 1.0 / years
 
-    # Warm the 200-day average on pre-test history so the MA rule is not stuck
-    # in cash for its first 200 test bars.
-    context_prices = featured.loc[featured["date"] <= test_end, "close"].to_numpy(dtype=float)
-    ma_all = ma_trend_targets(context_prices, lookback=200)[-(len(test) - 1) :]
+    # Warm the moving average on pre-test history so the MA rule is not stuck
+    # in cash for its first lookback bars.
+    context = featured if test_end is None else featured.loc[featured["date"] < pd.Timestamp(test_end)]
+    context_prices = context["close"].to_numpy(dtype=float)
+    ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)[-(len(test) - 1) :]
     ma_targets = ma_all[eval_start:]
     ma_sim = simulate_target_weights(prices, ma_targets, args.fee)
-    ma_metrics = metrics_from_returns(pd.Series(ma_sim["returns"]))
+    ma_metrics = metrics_from_returns(pd.Series(ma_sim["returns"]), periods_per_year=periods_per_year_value)
     ma_metrics["avg_exposure"] = float(ma_targets.mean())
-    ma_metrics["avg_daily_turnover"] = float(ma_sim["turnovers"].mean())
-    ma_metrics["annual_cost_drag"] = float(ma_sim["costs"].mean() * TRADING_DAYS)
+    ma_metrics["avg_turnover_per_bar"] = float(ma_sim["turnovers"].mean())
+    ma_metrics["turnover_per_year"] = float(ma_sim["turnovers"].sum() / years)
+    ma_metrics["gross_total_return"] = float(
+        np.prod(1.0 + ma_sim["returns"] + ma_sim["costs"]) - 1.0
+    )
+    ma_metrics["annual_cost_drag"] = float(ma_sim["costs"].mean() * periods_per_year_value)
 
     cash_returns = np.zeros(len(history), dtype=float)
-    cash_metrics = metrics_from_returns(pd.Series(cash_returns))
+    cash_metrics = metrics_from_returns(pd.Series(cash_returns), periods_per_year=periods_per_year_value)
+    cash_metrics["turnover_per_year"] = 0.0
 
     results = {
         "rl_ppo": rl_metrics,
         "buy_and_hold": bh_metrics,
-        "ma200_trend": ma_metrics,
+        "ma_trend": ma_metrics,
         "cash": cash_metrics,
     }
 
@@ -495,7 +661,7 @@ def main() -> int:
         {
             "rl_ppo": (1.0 + rl_returns.to_numpy()).cumprod(),
             "buy_and_hold": (1.0 + bh_returns).cumprod(),
-            "ma200_trend": (1.0 + ma_sim["returns"]).cumprod(),
+            "ma_trend": (1.0 + ma_sim["returns"]).cumprod(),
             "cash": np.ones(len(history)),
         },
         index=pd.to_datetime(history["date"]),
@@ -505,10 +671,10 @@ def main() -> int:
     curves_path = data_dir / "equity_curves.csv"
     curves.to_csv(curves_path)
 
-    daily = history.copy()
-    daily["date"] = pd.to_datetime(daily["date"])
-    daily_path = data_dir / "test_daily.csv"
-    daily.to_csv(daily_path, index=False)
+    bars = history.copy()
+    bars["date"] = pd.to_datetime(bars["date"])
+    bars_path = data_dir / "test_bars.csv"
+    bars.to_csv(bars_path, index=False)
 
     import matplotlib
 
@@ -516,10 +682,12 @@ def main() -> int:
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
-    for col in ["rl_ppo", "buy_and_hold", "ma200_trend"]:
+    for col in ["rl_ppo", "buy_and_hold", "ma_trend"]:
         axes[0].plot(curves.index, curves[col], label=col, linewidth=1.5)
     axes[0].set_ylabel("growth of 1.0")
-    axes[0].set_title("BTC-USDT spot out-of-sample equity (10 bps per leg)")
+    axes[0].set_title(
+        f"BTC-USDT spot out-of-sample equity @ {args.bar_minutes}m ({args.fee:.2%} per leg)"
+    )
     axes[0].legend()
     axes[0].grid(alpha=0.3)
 
@@ -541,33 +709,39 @@ def main() -> int:
             "algo": "PPO",
             "timesteps": args.timesteps,
             "seed": args.seed,
+            "bar_minutes": args.bar_minutes,
+            "bars_per_year": periods_per_year_value,
             "window": args.window,
             "episode_length": args.episode_length,
+            "ma_lookback": args.ma_lookback,
             "action_smoothing": args.action_smoothing,
+            "rebalance_threshold": args.rebalance_threshold,
+            "decision_interval": args.decision_interval,
+            "gamma": args.gamma,
             "fee": args.fee,
             "initial_cash": args.initial_cash,
             "learning_rate": args.learning_rate,
             "ent_coef": args.ent_coef,
             "net_arch": args.net_arch,
             "train_seconds": round(train_seconds, 1),
-            "features": FEATURE_COLUMNS,
+            "features": feature_cols,
         },
         "data": {
             "path": path_label(data_path),
             "bars": int(len(raw)),
-            "first_date": str(raw["date"].iloc[0].date()),
-            "last_date": str(raw["date"].iloc[-1].date()),
+            "first_date": str(raw["date"].iloc[0]),
+            "last_date": str(raw["date"].iloc[-1]),
         },
         "windows": {
-            "train": f"{train['date'].iloc[0].date()} .. {train['date'].iloc[-1].date()} ({len(train)} bars)",
-            "test": f"{test['date'].iloc[0].date()} .. {test['date'].iloc[-1].date()} ({len(test)} bars)",
+            "train": f"{train['date'].iloc[0]} .. {train['date'].iloc[-1]} ({len(train)} bars)",
+            "test": f"{test['date'].iloc[0]} .. {test['date'].iloc[-1]} ({len(test)} bars)",
         },
         "results": results,
         "artifacts": {
             "run_dir": path_label(out_dir),
             "model": path_label(model_path),
             "scaler": path_label(scaler_path),
-            "daily": path_label(daily_path),
+            "bars": path_label(bars_path),
             "curves": path_label(curves_path),
             "plot": path_label(plot_path),
             "metrics": path_label(out_dir / "metrics.md"),

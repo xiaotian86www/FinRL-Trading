@@ -123,10 +123,10 @@ def test_history_length_and_equity_path():
         done = terminated or truncated
     history = env.history()
     assert len(history) == env.end_t - env.start_t
-    manual = (1.0 + history["daily_return"]).cumprod() * env.initial_cash
+    manual = (1.0 + history["bar_return"]).cumprod() * env.initial_cash
     assert np.allclose(history["equity"].to_numpy(), manual.to_numpy())
     assert np.allclose(
-        history["daily_return"],
+        history["bar_return"],
         history["gross_return"] - history["transaction_cost"],
     )
 

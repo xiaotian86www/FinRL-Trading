@@ -364,8 +364,9 @@ def ma_trend_targets(prices: np.ndarray, lookback: int = 200) -> np.ndarray:
 
 def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
     import torch
-    from stable_baselines3 import PPO
     from stable_baselines3.common.monitor import Monitor
+
+    from ppo_model import PPOModel
 
     if args.threads > 0:
         torch.set_num_threads(args.threads)
@@ -383,7 +384,7 @@ def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
     )
     env = Monitor(env)
     arch = [int(x) for x in args.net_arch.split(",") if x.strip()]
-    model = PPO(
+    model = PPOModel(
         "MlpPolicy",
         env,
         learning_rate=args.learning_rate,

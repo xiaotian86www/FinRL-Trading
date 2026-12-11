@@ -2,7 +2,7 @@
 """Train a PPO agent on BTC-USDT spot and backtest it out of sample.
 
 Pipeline
-  1. load (or optionally fetch) Binance BTCUSDT klines (daily by default, any
+  1. load (or optionally fetch) Binance BTCUSDT klines (15-minute by default, any
      bar size dividing 1440 minutes via --bar-minutes)
   2. build causal technical features and z-score them on the train window only
   3. train PPO on the train window with random fixed-length episodes
@@ -14,7 +14,7 @@ Example
   D:/miniconda/envs/finrl/python.exe scripts/rl_btc_backtest.py \
       --train-start 2019-01-01 --train-end 2024-01-01 \
       --test-start 2024-01-01 \
-      --timesteps 200000 --fee 0.001
+      --timesteps 100000 --fee 0.001
 """
 from __future__ import annotations
 
@@ -103,9 +103,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--bar-minutes",
         type=int,
-        default=1440,
-        help="bar size in minutes: 1440 = daily, 15 = 15-minute; any divisor of "
-        "1440 works, and crypto trades 24/7",
+        default=15,
+        help="bar size in minutes: 15 = 15-minute (default), 1440 = daily; any "
+        "divisor of 1440 works, and crypto trades 24/7",
     )
     p.add_argument(
         "--data",
@@ -126,51 +126,52 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="test end boundary (exclusive; empty = last bar in the file)",
     )
-    p.add_argument("--timesteps", type=int, default=200_000)
+    p.add_argument("--timesteps", type=int, default=100_000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
         "--window",
         type=int,
-        default=10,
-        help="observation window in bars (default: 10); scale it to the bar size yourself",
+        default=32,
+        help="observation window in bars (default: 32 for 15m); scale it to the bar size yourself",
     )
     p.add_argument(
         "--episode-length",
         type=int,
-        default=365,
-        help="training episode length in bars (default: 365); evaluation runs the full test window",
+        default=2880,
+        help="training episode length in bars (default: 2880, 30 days of 15m bars); "
+        "evaluation runs the full test window",
     )
     p.add_argument(
         "--ma-lookback",
         type=int,
-        default=200,
-        help="MA-trend benchmark lookback in bars (default: 200)",
+        default=1920,
+        help="MA-trend benchmark lookback in bars (default: 1920, 20 days of 15m bars)",
     )
     p.add_argument("--fee", type=float, default=0.001, help="per-leg fee on traded notional (0.001 = 10 bps)")
     p.add_argument("--initial-cash", type=float, default=100_000.0)
     p.add_argument("--learning-rate", type=float, default=3e-4)
     p.add_argument("--ent-coef", type=float, default=0.003)
-    p.add_argument("--gamma", type=float, default=0.99, help="discount factor (default: 0.99)")
+    p.add_argument("--gamma", type=float, default=0.998, help="discount factor (default: 0.998)")
     p.add_argument("--net-arch", default="128,128")
     p.add_argument("--threads", type=int, default=4, help="torch CPU threads (0 = leave default)")
     p.add_argument(
         "--action-smoothing",
         type=float,
-        default=1.0,
-        help="fraction of the way to the requested weight moved per bar (default: 1.0, "
-        "trade straight to the requested weight)",
+        default=0.03,
+        help="fraction of the way to the requested weight moved per bar (default: 0.03; "
+        "1.0 trades straight to the requested weight)",
     )
     p.add_argument(
         "--decision-interval",
         type=int,
-        default=1,
-        help="bars between rebalances (default: 1 = every bar)",
+        default=8,
+        help="bars between rebalances (default: 8 = every 2 hours on 15m bars)",
     )
     p.add_argument(
         "--rebalance-threshold",
         type=float,
-        default=0.0,
-        help="no-trade band on weight deviation (default: 0.0 = always trade)",
+        default=0.02,
+        help="no-trade band on weight deviation (default: 0.02 = 2 points of weight)",
     )
     p.add_argument(
         "--out-dir",

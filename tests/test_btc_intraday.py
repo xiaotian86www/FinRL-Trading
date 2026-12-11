@@ -221,7 +221,8 @@ def test_resolve_timeframe_keeps_caller_values():
     path, ppy, bars_per_day = resolve_timeframe(args)
     assert (ppy, bars_per_day) == (periods_per_year(15), 96)
     assert path.name == "BTCUSDT_15m.csv"
-    # Intraday runs get the plain literals; scaling them is the caller's job.
+    # Intraday runs get the plain literals (deliberately not the CLI defaults);
+    # scaling them is the caller's job.
     assert (args.window, args.episode_length, args.ma_lookback) == (10, 365, 200)
     assert (args.decision_interval, args.action_smoothing, args.rebalance_threshold) == (
         1,

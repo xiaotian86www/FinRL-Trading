@@ -9,10 +9,10 @@ Observation (1-D float32):
     window * n_features past features (oldest first) + current weight
 
 Reward:
-    scaling * log1p(clip(net_return, -net_clip, net_clip)), where
+    scaling * log1p(clip(net_return, net_floor, net_ceiling)), where
     net_return = equity[t+1] / equity[t] - 1.  RewardConfig can additionally
-    charge a new-drawdown penalty and a tail-loss penalty (R1); both default to
-    zero, which reproduces R0.
+    charge asymmetric turnover, drawdown level/duration, trade-close MAE/time,
+    trade-return tail, and ruin terms; see reward.py for the decomposition.
 
 The action is a target weight.  An :class:`OrderEngine` turns it into a
 limit entry, market reduction or protective stop, matched against the next
@@ -32,10 +32,10 @@ from gymnasium import Env, spaces
 
 try:  # package import
     from .execution import EPS, ExecutionConfig, Fill, OrderEngine
-    from .reward import RewardConfig
+    from .reward import RewardBreakdown, RewardConfig
 except ImportError:  # top-level import used by scripts and tests
     from execution import EPS, ExecutionConfig, Fill, OrderEngine
-    from reward import RewardConfig
+    from reward import RewardBreakdown, RewardConfig
 
 TRADING_DAYS = 365  # crypto trades every day; used for annualisation only
 MINUTES_PER_DAY = 1440
@@ -446,7 +446,8 @@ class BTCPositionEnv(Env):
     fee : default maker and taker fee rate on traded notional (0.001 = 10 bps).
     initial_cash : starting equity.
     execution_config : order rules and fees; defaults to `fee` for both sides.
-    reward_config : reward coefficients; defaults to R0 (plain log1p return).
+    reward_config : reward coefficients; see reward.RewardConfig.  The default
+        keeps all optional penalties off but floors net returns near -1.
     random_start / episode_length : training-time episode sampling.  With
         random_start=True each reset starts at a random bar and runs
         episode_length steps, which exposes PPO to many market regimes.
@@ -555,9 +556,19 @@ class BTCPositionEnv(Env):
         self.btc_returns: list[float] = []
         self.drawdowns: list[float] = []
         self.rewards: list[float] = []
+        self.reward_bases: list[float] = []
+        self.reward_turnovers: list[float] = []
+        self.reward_drawdowns: list[float] = []
+        self.reward_tails: list[float] = []
+        self.reward_maes: list[float] = []
+        self.reward_times: list[float] = []
+        self.reward_ruins: list[float] = []
         self.peak_equity = self.initial_cash
-        self.prev_drawdown = 0.0
-        self.return_window: deque[float] = deque(maxlen=self.reward_config.tail_window)
+        self.drawdown_bars = 0
+        self.trade_return_window: deque[float] = deque(
+            maxlen=self.reward_config.tail_window
+        )
+        self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
         self._reset_execution_book()
         self._reset_trade_book()
 
@@ -583,6 +594,7 @@ class BTCPositionEnv(Env):
         self.trades: list[dict] = []
         self._trade: dict | None = None
         self._next_trade_id = 1
+        self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
 
     def _close_trade(self, mark_price: float, bar_index: int, reason: str, *, mark: bool = False) -> None:
         trade = self._trade
@@ -600,6 +612,8 @@ class BTCPositionEnv(Env):
         pnl = trade["cash_in"] - trade["cash_out"]
         qty_bought = trade["qty_bought"]
         qty_sold = trade["qty_sold"]
+        trade_return = pnl / trade["cash_out"] if trade["cash_out"] > EPS else 0.0
+        bars_held = max(1, bar_index - trade["entry_bar"] + 1)
         self.trades.append(
             {
                 "trade_id": trade["trade_id"],
@@ -610,9 +624,9 @@ class BTCPositionEnv(Env):
                 "exit_price": trade["exit_notional"] / qty_sold if qty_sold > EPS else mark_price,
                 "qty": qty_bought,
                 "pnl": pnl,
-                "return_pct": pnl / trade["cash_out"] if trade["cash_out"] > EPS else 0.0,
+                "return_pct": trade_return,
                 "fees": trade["fees"],
-                "bars_held": max(1, bar_index - trade["entry_bar"] + 1),
+                "bars_held": bars_held,
                 "mae": trade["mae"],
                 "mfe": trade["mfe"],
                 "n_fills": trade["n_fills"],
@@ -620,6 +634,32 @@ class BTCPositionEnv(Env):
             }
         )
         self._trade = None
+        if not mark:
+            self._credit_trade_close(trade_return, float(trade["mae"]), bars_held)
+
+    def _credit_trade_close(
+        self, trade_return: float, mae: float, bars_held: int
+    ) -> None:
+        """Charge path/Tail terms once, on the bar a round trip closes."""
+        cfg = self.reward_config
+        mae_pen = -cfg.mae_penalty * max(0.0, -float(mae))
+        time_pen = 0.0
+        if cfg.time_penalty > 0.0:
+            time_pen = -cfg.time_penalty * max(
+                0.0, float(bars_held - cfg.target_bars)
+            ) / float(cfg.target_bars)
+        tail_pen = 0.0
+        if cfg.tail_penalty > 0.0 and len(self.trade_return_window) >= min(
+            20, cfg.tail_window
+        ):
+            threshold = float(
+                np.quantile(np.asarray(self.trade_return_window), cfg.tail_quantile)
+            )
+            tail_pen = -cfg.tail_penalty * max(0.0, threshold - float(trade_return))
+        self.trade_return_window.append(float(trade_return))
+        self._trade_reward_pending["mae"] += mae_pen
+        self._trade_reward_pending["time"] += time_pen
+        self._trade_reward_pending["tail"] += tail_pen
 
     def _update_trade_excursion(self, low: float, high: float) -> None:
         trade = self._trade
@@ -712,22 +752,45 @@ class BTCPositionEnv(Env):
         obs = np.concatenate([rows.reshape(-1), np.array([self.weight], dtype=np.float32)])
         return obs.astype(np.float32)
 
-    def _reward(self, net: float, drawdown: float) -> float:
-        """R0 log utility plus optional R1 drawdown/tail penalties."""
+    def _reward(
+        self,
+        net: float,
+        drawdown: float,
+        *,
+        target_delta: float = 0.0,
+        ruined: bool = False,
+    ) -> RewardBreakdown:
+        """Decompose one bar's reward into base, cost, path and ruin terms."""
         cfg = self.reward_config
-        clipped = float(np.clip(net, -cfg.net_clip, cfg.net_clip))
-        reward = cfg.scaling * float(np.log1p(clipped))
-        if cfg.drawdown_penalty > 0.0:
-            reward -= cfg.drawdown_penalty * max(0.0, drawdown - self.prev_drawdown)
-        if cfg.tail_penalty > 0.0:
-            min_obs = min(30, cfg.tail_window)
-            if len(self.return_window) >= min_obs:
-                threshold = float(np.quantile(np.asarray(self.return_window), cfg.tail_quantile))
-                reward -= cfg.tail_penalty * max(0.0, threshold - net)
-        self.return_window.append(float(net))
-        self.peak_equity = max(self.peak_equity, self.equity)
-        self.prev_drawdown = drawdown
-        return float(reward)
+        clipped = float(np.clip(net, cfg.net_floor, cfg.net_ceiling))
+        base = cfg.scaling * float(np.log1p(clipped))
+
+        turnover = 0.0
+        if target_delta > 0.0:
+            turnover = -cfg.turnover_penalty_in * target_delta
+        elif target_delta < 0.0:
+            turnover = -cfg.turnover_penalty_out * (-target_delta)
+
+        if drawdown > cfg.dd_threshold:
+            self.drawdown_bars += 1
+        else:
+            self.drawdown_bars = 0
+        drawdown_pen = -cfg.drawdown_penalty * max(0.0, drawdown - cfg.dd_threshold)
+        if self.drawdown_bars > 0:
+            drawdown_pen -= cfg.drawdown_duration_penalty
+
+        pending = self._trade_reward_pending
+        breakdown = RewardBreakdown(
+            base=base,
+            turnover=turnover,
+            drawdown=drawdown_pen,
+            tail=pending["tail"],
+            mae=pending["mae"],
+            time=pending["time"],
+            ruin=-cfg.ruin_penalty if ruined else 0.0,
+        )
+        self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
+        return breakdown
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
@@ -756,9 +819,19 @@ class BTCPositionEnv(Env):
         self.btc_returns = []
         self.drawdowns = []
         self.rewards = []
+        self.reward_bases = []
+        self.reward_turnovers = []
+        self.reward_drawdowns = []
+        self.reward_tails = []
+        self.reward_maes = []
+        self.reward_times = []
+        self.reward_ruins = []
         self.peak_equity = self.initial_cash
-        self.prev_drawdown = 0.0
-        self.return_window.clear()
+        self.drawdown_bars = 0
+        # Keep the closed-trade tail history across training resets: a 30-day
+        # episode often closes fewer than 20 trades, which would make the CVaR
+        # term unreachable.  A fresh env object still starts with an empty window.
+        self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
         return self._obs(), {}
 
     def step(self, action):
@@ -773,6 +846,8 @@ class BTCPositionEnv(Env):
         start_equity = self.equity
         price_t = self.close[self.t]
         w_prev = self.weight
+        target_delta = 0.0
+        self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
         self._steps_since_decision += 1
         if self._steps_since_decision >= self.decision_interval:
             self._steps_since_decision = 0
@@ -780,6 +855,7 @@ class BTCPositionEnv(Env):
                 target = w_prev
             else:
                 target = w_prev + self.action_smoothing * (desired - w_prev)
+            target_delta = target - w_prev
             self.engine.on_decision(
                 target, price_t, self.equity, self.btc_qty, self.avg_entry, self.cash
             )
@@ -818,9 +894,17 @@ class BTCPositionEnv(Env):
         cost = fee_total / start_equity if start_equity > 0.0 else 0.0
         turnover = notional / start_equity if start_equity > 0.0 else 0.0
         gross = net + cost
-        peak = max(self.peak_equity, self.equity)
+        self.peak_equity = max(self.peak_equity, self.equity)
+        peak = self.peak_equity
         drawdown = 1.0 - self.equity / peak if peak > 0.0 else 0.0
-        reward = self._reward(net, drawdown)
+        ruined = bool(
+            self.reward_config.ruin_threshold > 0.0
+            and self.equity <= self.initial_cash * self.reward_config.ruin_threshold
+        )
+        breakdown = self._reward(
+            net, drawdown, target_delta=target_delta, ruined=ruined
+        )
+        reward = breakdown.total
         unrealized = (
             self.btc_qty * (self.close[self.t] - self.avg_entry) if self.btc_qty > 0.0 else 0.0
         )
@@ -835,6 +919,13 @@ class BTCPositionEnv(Env):
         self.btc_returns.append(r_next)
         self.drawdowns.append(drawdown)
         self.rewards.append(reward)
+        self.reward_bases.append(breakdown.base)
+        self.reward_turnovers.append(breakdown.turnover)
+        self.reward_drawdowns.append(breakdown.drawdown)
+        self.reward_tails.append(breakdown.tail)
+        self.reward_maes.append(breakdown.mae)
+        self.reward_times.append(breakdown.time)
+        self.reward_ruins.append(breakdown.ruin)
         self.cashs.append(self.cash)
         self.btc_qtys.append(self.btc_qty)
         self.avg_entries.append(self.avg_entry)
@@ -844,7 +935,7 @@ class BTCPositionEnv(Env):
         self.maker_fees.append(maker_total)
         self.taker_fees.append(taker_total)
 
-        terminated = self.t >= self.end_t
+        terminated = bool(self.t >= self.end_t or ruined)
         truncated = (
             not terminated
             and self.episode_length is not None
@@ -870,6 +961,8 @@ class BTCPositionEnv(Env):
             "pending_orders": len(self.engine.pending),
             "drawdown": drawdown,
             "reward": reward,
+            **breakdown.as_dict(),
+            "bankrupt": ruined,
             "trade_id": self._trade["trade_id"] if self._trade is not None else 0,
         }
         return self._obs(), reward, terminated, truncated, info
@@ -895,6 +988,13 @@ class BTCPositionEnv(Env):
             "btc_return": self.btc_returns,
             "drawdown": self.drawdowns,
             "reward": self.rewards,
+            "reward_base": self.reward_bases,
+            "reward_turnover": self.reward_turnovers,
+            "reward_drawdown": self.reward_drawdowns,
+            "reward_tail": self.reward_tails,
+            "reward_mae": self.reward_maes,
+            "reward_time": self.reward_times,
+            "reward_ruin": self.reward_ruins,
         }
         data.update(
             {

@@ -5,7 +5,7 @@
 - 解释器：`D:/miniconda/envs/finrl/python.exe`（Python 3.11），CPU 训练，依赖见 `requirements.txt`。
 - 抓数据：`python scripts/fetch_btc_usdt.py`
 - 回测：`python scripts/rl_btc_backtest.py`
-- 测试必须用 `python -m pytest tests/test_btc_env.py tests/test_btc_intraday.py -q`（pytest 不在 PATH）。
+- 测试必须用 `python -m pytest tests/test_btc_env.py tests/test_btc_intraday.py tests/test_execution.py -q`（pytest 不在 PATH）。
 
 ## 必须遵守
 
@@ -13,7 +13,7 @@
 - `window` / `episode-length` / `ma-lookback` / `decision-interval` 一律按 bar 数解释，不随周期自动换算。
 - 训练/测试区间为左闭右开 `[start, end)`；只写日期表示当天 00:00；测试结束留空表示数据末尾。
 - 特征只能因果（只用 t 及之前的数据），z-score 参数只取自训练集，warmup 丢弃。
-- 回测按 bar 收盘成交，不引入滑点、买卖价差或市场冲击假设。
+- 回测在 `close[t]` 决策、`t+1` 的 OHLC 撮合（限价 / 市价 / 止损），不引入未声明的滑点、买卖价差或市场冲击假设。
 - Binance 2017-2018 缺口保留，不插值、不补数据。
 - 复现或对比实验前核对 `summary.json` 的 `config` 与输入 CSV；跨实验比较须保持 `--action-smoothing` 一致。
 
@@ -26,7 +26,8 @@
 ## 代码位置
 
 `scripts/fetch_btc_usdt.py`（抓取校验）、`src/strategies/btc_env.py`（特征、FeatureScaler、`BTCPositionEnv`）、
-`scripts/rl_btc_backtest.py`（训练、基准、指标、报告）、`tests/test_btc_env.py` 与 `tests/test_btc_intraday.py`。
+`src/strategies/execution.py`（订单、撮合、费用）、`scripts/rl_btc_backtest.py`（训练、基准、指标、报告）、
+`tests/test_btc_env.py`、`tests/test_btc_intraday.py` 与 `tests/test_execution.py`。
 
 ## 故障处理
 

@@ -39,6 +39,7 @@ from btc_env import (  # noqa: E402
     feature_columns,
     periods_per_year,
 )
+from execution import ExecutionConfig  # noqa: E402
 
 DEFAULT_DATA = ROOT / "data" / "crypto" / "BTCUSDT_1d.csv"
 # Binance interval labels for the bar sizes we can name; any other divisor of
@@ -184,6 +185,35 @@ def parse_args() -> argparse.Namespace:
         help="MA-trend benchmark lookback in bars (default: 1920, 20 days of 15m bars)",
     )
     p.add_argument("--fee", type=float, default=0.001, help="per-leg fee on traded notional (0.001 = 10 bps)")
+    p.add_argument(
+        "--maker-fee",
+        type=float,
+        default=None,
+        help="maker fee for resting limit fills (default: --fee)",
+    )
+    p.add_argument(
+        "--taker-fee",
+        type=float,
+        default=None,
+        help="taker fee for market/stop fills (default: --fee)",
+    )
+    p.add_argument(
+        "--entry-order-type",
+        choices=("limit", "market"),
+        default="limit",
+        help="entry: limit below the decision close (default) or next-open market",
+    )
+    p.add_argument("--limit-offset-bps", type=float, default=10.0, help="entry limit offset below the decision close")
+    p.add_argument("--slippage-bps", type=float, default=0.0, help="adverse slippage on market/stop fills")
+    p.add_argument("--stop-loss-pct", type=float, default=0.0, help="protective stop below average entry; 0 disables")
+    p.add_argument("--order-ttl", type=int, default=4, help="bars an unfilled entry limit stays alive")
+    p.add_argument("--fill-buffer-bps", type=float, default=0.0, help="extra limit-trigger buffer")
+    p.add_argument(
+        "--order-refresh-threshold",
+        type=float,
+        default=0.02,
+        help="re-place a resting entry only when the target moves more than this",
+    )
     p.add_argument("--initial-cash", type=float, default=100_000.0)
     p.add_argument("--learning-rate", type=float, default=3e-4)
     p.add_argument("--ent-coef", type=float, default=0.003)
@@ -193,21 +223,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--action-smoothing",
         type=float,
-        default=0.03,
-        help="fraction of the way to the requested weight moved per bar (default: 0.03; "
+        default=1.0,
+        help="fraction of the way to the requested weight moved per bar (default: 1.0; "
         "1.0 trades straight to the requested weight)",
     )
     p.add_argument(
         "--decision-interval",
         type=int,
-        default=8,
-        help="bars between rebalances (default: 8 = every 2 hours on 15m bars)",
+        default=1,
+        help="bars between rebalances (default: 1 = every bar)",
     )
     p.add_argument(
         "--rebalance-threshold",
         type=float,
-        default=0.02,
-        help="no-trade band on weight deviation (default: 0.02 = 2 points of weight)",
+        default=0.0,
+        help="no-trade band on weight deviation (default: 0.0 = always trade)",
     )
     p.add_argument(
         "--out-dir",
@@ -216,6 +246,24 @@ def parse_args() -> argparse.Namespace:
         help="run directory (default: results/<YYYY-MM-DD_HHMMSS>_seed<seed>[_smooth<alpha>])",
     )
     return p.parse_args()
+
+
+def build_execution_config(args: argparse.Namespace) -> ExecutionConfig:
+    """Build the order-execution config shared by training and evaluation."""
+    fee = float(getattr(args, "fee", 0.001))
+    maker_fee = getattr(args, "maker_fee", None)
+    taker_fee = getattr(args, "taker_fee", None)
+    return ExecutionConfig(
+        maker_fee=fee if maker_fee is None else maker_fee,
+        taker_fee=fee if taker_fee is None else taker_fee,
+        entry_order_type=getattr(args, "entry_order_type", "limit"),
+        slippage_bps=getattr(args, "slippage_bps", 0.0),
+        limit_offset_bps=getattr(args, "limit_offset_bps", 10.0),
+        stop_loss_pct=getattr(args, "stop_loss_pct", 0.0),
+        order_ttl=getattr(args, "order_ttl", 4),
+        fill_buffer_bps=getattr(args, "fill_buffer_bps", 0.0),
+        order_refresh_threshold=getattr(args, "order_refresh_threshold", 0.02),
+    )
 
 
 def resolve_timeframe(args: argparse.Namespace) -> tuple[Path, int, int]:
@@ -247,6 +295,10 @@ def resolve_timeframe(args: argparse.Namespace) -> tuple[Path, int, int]:
         raise SystemExit(f"ma_lookback must be >= 1, got {args.ma_lookback}")
     if not 0.0 < args.gamma < 1.0:
         raise SystemExit(f"gamma must be in (0, 1), got {args.gamma}")
+    try:
+        build_execution_config(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     if args.data is None:
         data_path = DEFAULT_DATA_BY_BAR.get(bar_minutes)
@@ -417,6 +469,7 @@ def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
         rebalance_threshold=args.rebalance_threshold,
         decision_interval=args.decision_interval,
         feature_cols=feature_cols,
+        execution_config=build_execution_config(args),
     )
     env = Monitor(env)
     arch = [int(x) for x in args.net_arch.split(",") if x.strip()]
@@ -458,6 +511,7 @@ def evaluate_policy(model, test: pd.DataFrame, args, feature_cols: list[str]) ->
         rebalance_threshold=args.rebalance_threshold,
         decision_interval=args.decision_interval,
         feature_cols=feature_cols,
+        execution_config=build_execution_config(args),
     )
     obs, _ = env.reset()
     done = False
@@ -482,6 +536,12 @@ def _summary_header(summary: dict) -> list[str]:
         f"- test: {summary['windows']['test']} (out of sample)",
         f"- bar size: {cfg['bar_minutes']} minutes ({cfg['bars_per_year']} bars/year, 24/7)",
         f"- fee: {cfg['fee']:.4%} per leg, long-only spot, no leverage",
+        (
+            f"- execution: entry {cfg['execution']['entry_order_type']}, "
+            f"maker {cfg['execution']['maker_fee']:.4%}, taker {cfg['execution']['taker_fee']:.4%}, "
+            f"limit offset {cfg['execution']['limit_offset_bps']:g} bps, "
+            f"stop {cfg['execution']['stop_loss_pct']:.2%}"
+        ),
         f"- window: {cfg['window']} bars; episode length: {cfg['episode_length']} bars",
         f"- rebalance: every {cfg['decision_interval']} bar(s), no-trade band "
         f"{cfg['rebalance_threshold']:.2%}, action smoothing {cfg['action_smoothing']:g}",
@@ -586,7 +646,7 @@ def write_report(summary: dict, path: Path) -> None:
         "## Caveats",
         "",
         "- Single chronological split; no walk-forward or regime-robustness test.",
-        "- Bar-close execution; no slippage, spread or market impact.",
+        "- Orders decided at bar close and filled on the next bar; no spread or market impact.",
         "- PPO is sensitive to the random seed and hyperparameters; rerun with other --seed values.",
         "- High turnover makes the result sensitive to fees and execution delays.",
         "",
@@ -765,6 +825,7 @@ def main() -> int:
     fig.savefig(plot_path, dpi=130)
     plt.close(fig)
 
+    exec_cfg = build_execution_config(args)
     summary = {
         "run_id": run_id,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -782,6 +843,17 @@ def main() -> int:
             "decision_interval": args.decision_interval,
             "gamma": args.gamma,
             "fee": args.fee,
+            "execution": {
+                "maker_fee": exec_cfg.maker_fee,
+                "taker_fee": exec_cfg.taker_fee,
+                "entry_order_type": exec_cfg.entry_order_type,
+                "slippage_bps": exec_cfg.slippage_bps,
+                "limit_offset_bps": exec_cfg.limit_offset_bps,
+                "stop_loss_pct": exec_cfg.stop_loss_pct,
+                "order_ttl": exec_cfg.order_ttl,
+                "fill_buffer_bps": exec_cfg.fill_buffer_bps,
+                "order_refresh_threshold": exec_cfg.order_refresh_threshold,
+            },
             "initial_cash": args.initial_cash,
             "learning_rate": args.learning_rate,
             "ent_coef": args.ent_coef,

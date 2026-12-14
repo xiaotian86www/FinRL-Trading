@@ -10,16 +10,14 @@ Observation (1-D float32):
 
 Reward:
     log1p(net_return) * reward_scaling, where
-    net_return = w_target * r_next - fee * |w_target - w_drift|
+    net_return = equity[t+1] / equity[t] - 1
 
-    r_next  = close[t+1] / close[t] - 1
-    w_drift = w_prev * (1 + r_next) / (1 + w_prev * r_next)
-
-Using the drifted weight means the fee is charged on the real rebalance trade,
-not on the notional that simply moved with the price.
+The action is a target weight.  An :class:`OrderEngine` turns it into a
+limit entry, market reduction or protective stop, matched against the next
+OHLC bar; fees are charged when a fill occurs.
 
 Everything here is causal: the observation at bar t uses bars <= t only, and
-the action is applied to the t -> t+1 return.
+orders decided at close[t] are matched on bar t+1.
 """
 from __future__ import annotations
 
@@ -28,6 +26,11 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from gymnasium import Env, spaces
+
+try:  # package import
+    from .execution import EPS, ExecutionConfig, Fill, OrderEngine
+except ImportError:  # top-level import used by scripts and tests
+    from execution import EPS, ExecutionConfig, Fill, OrderEngine
 
 TRADING_DAYS = 365  # crypto trades every day; used for annualisation only
 MINUTES_PER_DAY = 1440
@@ -435,8 +438,9 @@ class BTCPositionEnv(Env):
     df : DataFrame returned by build_features (already scaled or not; the env
          just consumes feature_cols).
     window : number of past rows in the observation.
-    fee : per-leg fee rate on traded notional (0.001 = 10 bps).
+    fee : default maker and taker fee rate on traded notional (0.001 = 10 bps).
     initial_cash : starting equity.
+    execution_config : order rules and fees; defaults to `fee` for both sides.
     reward_scaling : multiplier on log1p(net return).
     random_start / episode_length : training-time episode sampling.  With
         random_start=True each reset starts at a random bar and runs
@@ -460,6 +464,7 @@ class BTCPositionEnv(Env):
         action_smoothing: float = 1.0,
         rebalance_threshold: float = 0.0,
         decision_interval: int = 1,
+        execution_config: ExecutionConfig | None = None,
     ):
         super().__init__()
         if df is None or len(df) == 0:
@@ -497,8 +502,19 @@ class BTCPositionEnv(Env):
             raise ValueError(f"df is missing columns: {sorted(missing)}")
         if len(self.df) < self.window + 3:
             raise ValueError(f"df too short for window={self.window}: {len(self.df)} rows")
+        ohlc_missing = {"open", "high", "low", "volume"} - set(self.df.columns)
+        if ohlc_missing:
+            raise ValueError(f"orders execution requires OHLCV columns; missing {sorted(ohlc_missing)}")
         self.dates = pd.to_datetime(self.df["date"]).to_numpy()
         self.close = self.df["close"].to_numpy(dtype=float)
+        self.open = self.df["open"].to_numpy(dtype=float)
+        self.high = self.df["high"].to_numpy(dtype=float)
+        self.low = self.df["low"].to_numpy(dtype=float)
+        self.volume = self.df["volume"].to_numpy(dtype=float)
+        self.execution_config = execution_config or ExecutionConfig(
+            maker_fee=self.fee, taker_fee=self.fee
+        )
+        self.engine = OrderEngine(self.execution_config)
         self.features = self.df[self.feature_cols].to_numpy(dtype=np.float32)
         if not np.isfinite(self.features).all():
             raise ValueError("feature matrix contains NaN/inf; run build_features first")
@@ -532,8 +548,66 @@ class BTCPositionEnv(Env):
         self.record_dates: list[pd.Timestamp] = []
         self.equities: list[float] = []
         self.btc_returns: list[float] = []
+        self._reset_execution_book()
 
     # ------------------------------------------------------------------ gym API
+    def _reset_execution_book(self) -> None:
+        """Reset the cash/BTC book and the per-bar execution records."""
+        self.cash = self.initial_cash
+        self.btc_qty = 0.0
+        self.avg_entry = 0.0
+        self.realized_pnl = 0.0
+        self.cashs: list[float] = []
+        self.btc_qtys: list[float] = []
+        self.avg_entries: list[float] = []
+        self.realized_pnls: list[float] = []
+        self.unrealized_pnls: list[float] = []
+        self.fill_counts: list[int] = []
+        self.maker_fees: list[float] = []
+        self.taker_fees: list[float] = []
+        self.engine.reset()
+
+    def _apply_fill(self, fill: Fill) -> None:
+        """Apply one full fill to cash, BTC quantity and average entry."""
+        qty = float(fill.qty)
+        if qty <= 0.0:
+            return
+        if fill.side == "buy":
+            cost = qty * fill.price + fill.fee
+            if cost > self.cash:
+                # Numerical safety only; the engine already sizes against cash.
+                scale = self.cash / cost if cost > 0.0 else 0.0
+                qty *= scale
+                fill.qty = qty
+                fill.fee *= scale
+                cost = qty * fill.price + fill.fee
+            if qty <= 0.0:
+                return
+            prev_qty = self.btc_qty
+            new_qty = prev_qty + qty
+            self.avg_entry = (
+                (self.avg_entry * prev_qty + fill.price * qty + fill.fee) / new_qty
+                if new_qty > 0.0
+                else 0.0
+            )
+            self.btc_qty = new_qty
+            self.cash -= cost
+        else:
+            original_qty = qty
+            qty = min(qty, self.btc_qty)
+            if qty <= 0.0:
+                return
+            if qty < original_qty:
+                fill.qty = qty
+                fill.fee *= qty / original_qty
+            proceeds = qty * fill.price - fill.fee
+            self.realized_pnl += (fill.price - self.avg_entry) * qty - fill.fee
+            self.cash += proceeds
+            self.btc_qty -= qty
+            if self.btc_qty <= EPS:
+                self.btc_qty = 0.0
+                self.avg_entry = 0.0
+
     def _obs(self) -> np.ndarray:
         rows = self.features[self.t - self.window + 1 : self.t + 1]
         obs = np.concatenate([rows.reshape(-1), np.array([self.weight], dtype=np.float32)])
@@ -554,6 +628,7 @@ class BTCPositionEnv(Env):
         self._steps_since_decision = self.decision_interval
         self.equity = self.initial_cash
         self.weight = 0.0
+        self._reset_execution_book()
         self.returns = []
         self.gross_returns = []
         self.costs = []
@@ -569,45 +644,77 @@ class BTCPositionEnv(Env):
         if not np.isfinite(target):
             raise ValueError("action contains NaN/inf")
         desired = float(np.clip(target, 0.0, 1.0))
+        return self._step_orders(desired)
 
-        r_next = self.close[self.t + 1] / self.close[self.t] - 1.0
+    def _step_orders(self, desired: float):
+        """One bar with explicit orders: decide at close[t], fill at t+1."""
+        start_equity = self.equity
+        price_t = self.close[self.t]
         w_prev = self.weight
-        denominator = 1.0 + w_prev * r_next
-        w_drift = w_prev * (1.0 + r_next) / denominator if denominator > 0 else w_prev
-        # Execution constraint: move only a fraction of the way to the requested
-        # weight each bar, which caps turnover and fee drag.
-        # Trade only every decision_interval bars; between decisions the
-        # position drifts with the market and incurs no fee. At 15m this is
-        # the main lever against fee drag, because 10bps per leg dwarfs the
-        # per-bar edge.
         self._steps_since_decision += 1
         if self._steps_since_decision >= self.decision_interval:
             self._steps_since_decision = 0
-            # No-trade band: ignore small requested changes so policy noise
-            # does not generate a fee. Compare with the request, not the
-            # smoothed target, otherwise smoothing would hide a full exit.
-            if abs(desired - w_drift) < self.rebalance_threshold:
-                target = float(w_drift)
+            if abs(desired - w_prev) < self.rebalance_threshold:
+                target = w_prev
             else:
-                target = float(w_prev + self.action_smoothing * (desired - w_prev))
-        else:
-            target = float(w_drift)
-        turnover = abs(target - w_drift)
-        cost = self.fee * turnover
-        gross = target * r_next
-        net = gross - cost
-        self.equity *= 1.0 + net
+                target = w_prev + self.action_smoothing * (desired - w_prev)
+            self.engine.on_decision(
+                target, price_t, self.equity, self.btc_qty, self.avg_entry, self.cash
+            )
+
+        fills = self.engine.on_bar(
+            self.open[self.t + 1],
+            self.high[self.t + 1],
+            self.low[self.t + 1],
+            self.close[self.t + 1],
+            self.volume[self.t + 1],
+            btc_qty=self.btc_qty,
+            cash=self.cash,
+        )
+        fee_total = 0.0
+        maker_total = 0.0
+        taker_total = 0.0
+        notional = 0.0
+        for fill in fills:
+            self._apply_fill(fill)
+            fee_total += fill.fee
+            notional += fill.qty * fill.price
+            if fill.maker:
+                maker_total += fill.fee
+            else:
+                taker_total += fill.fee
+        self.engine.sync_stop(self.btc_qty, self.avg_entry)
+
+        self.t += 1
+        self.equity = self.cash + self.btc_qty * self.close[self.t]
+        self.weight = (
+            self.btc_qty * self.close[self.t] / self.equity if self.equity > 0.0 else 0.0
+        )
+        r_next = self.close[self.t] / self.close[self.t - 1] - 1.0
+        net = self.equity / start_equity - 1.0 if start_equity > 0.0 else 0.0
+        cost = fee_total / start_equity if start_equity > 0.0 else 0.0
+        turnover = notional / start_equity if start_equity > 0.0 else 0.0
+        gross = net + cost
+        unrealized = (
+            self.btc_qty * (self.close[self.t] - self.avg_entry) if self.btc_qty > 0.0 else 0.0
+        )
 
         self.returns.append(net)
         self.gross_returns.append(gross)
         self.costs.append(cost)
         self.turnovers.append(turnover)
-        self.weights.append(target)
-        self.record_dates.append(self.dates[self.t + 1])
+        self.weights.append(self.weight)
+        self.record_dates.append(self.dates[self.t])
         self.equities.append(self.equity)
         self.btc_returns.append(r_next)
-        self.weight = target
-        self.t += 1
+        self.cashs.append(self.cash)
+        self.btc_qtys.append(self.btc_qty)
+        self.avg_entries.append(self.avg_entry)
+        self.realized_pnls.append(self.realized_pnl)
+        self.unrealized_pnls.append(unrealized)
+        self.fill_counts.append(len(fills))
+        self.maker_fees.append(maker_total)
+        self.taker_fees.append(taker_total)
 
         terminated = self.t >= self.end_t
         truncated = (
@@ -619,12 +726,21 @@ class BTCPositionEnv(Env):
         info = {
             "date": _format_bar_date(self.dates[self.t]),
             "equity": self.equity,
-            "weight": target,
+            "weight": self.weight,
             "turnover": turnover,
             "cost": cost,
             "net_return": net,
             "gross_return": gross,
             "btc_return": r_next,
+            "cash": self.cash,
+            "btc_qty": self.btc_qty,
+            "avg_entry": self.avg_entry,
+            "fill_count": len(fills),
+            "maker_fee_paid": maker_total,
+            "taker_fee_paid": taker_total,
+            "realized_pnl": self.realized_pnl,
+            "unrealized_pnl": unrealized,
+            "pending_orders": len(self.engine.pending),
         }
         return self._obs(), reward, terminated, truncated, info
 
@@ -634,15 +750,26 @@ class BTCPositionEnv(Env):
     # ------------------------------------------------------------- bookkeeping
     def history(self) -> pd.DataFrame:
         """Per-bar record of the last episode (dates are the return dates)."""
-        return pd.DataFrame(
+        data = {
+            "date": self.record_dates,
+            "equity": self.equities,
+            "weight": self.weights,
+            "bar_return": self.returns,
+            "gross_return": self.gross_returns,
+            "transaction_cost": self.costs,
+            "turnover": self.turnovers,
+            "btc_return": self.btc_returns,
+        }
+        data.update(
             {
-                "date": self.record_dates,
-                "equity": self.equities,
-                "weight": self.weights,
-                "bar_return": self.returns,
-                "gross_return": self.gross_returns,
-                "transaction_cost": self.costs,
-                "turnover": self.turnovers,
-                "btc_return": self.btc_returns,
+                "cash": self.cashs,
+                "btc_qty": self.btc_qtys,
+                "avg_entry": self.avg_entries,
+                "realized_pnl": self.realized_pnls,
+                "unrealized_pnl": self.unrealized_pnls,
+                "fill_count": self.fill_counts,
+                "maker_fee_paid": self.maker_fees,
+                "taker_fee_paid": self.taker_fees,
             }
         )
+        return pd.DataFrame(data)

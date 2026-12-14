@@ -6,12 +6,14 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src" / "strategies"))
 
 from btc_env import FEATURE_COLUMNS, BTCPositionEnv, FeatureScaler, build_features  # noqa: E402
+from execution import ExecutionConfig  # noqa: E402
 from scripts.rl_btc_backtest import metrics_from_returns, simulate_target_weights  # noqa: E402
 
 
@@ -90,22 +92,43 @@ def test_zero_weight_keeps_equity_flat():
 
 def test_entry_fee_and_full_exposure_math():
     featured = build_features(make_frame())
-    env = BTCPositionEnv(featured, window=10, fee=0.001, initial_cash=1000.0)
+    env = BTCPositionEnv(
+        featured,
+        window=10,
+        fee=0.001,
+        initial_cash=1000.0,
+        execution_config=ExecutionConfig(entry_order_type="market"),
+    )
     env.reset(seed=0)
-    r_next = env.close[env.t + 1] / env.close[env.t] - 1.0
+    start_equity = env.equity
+    decision_price = env.close[env.t]
+    fill_price = env.open[env.t + 1]
+    close_price = env.close[env.t + 1]
+    qty = start_equity / decision_price / 1.001
+    fill_fee = qty * fill_price * 0.001
+    expected_equity = start_equity - qty * fill_price - fill_fee + qty * close_price
+
     _obs, _r, _term, _tr, info = env.step([1.0])
-    assert abs(info["turnover"] - 1.0) < 1e-12  # from cash into BTC
-    assert abs(info["cost"] - 0.001) < 1e-12
-    assert abs(info["net_return"] - (r_next - 0.001)) < 1e-12
-    assert abs(info["equity"] - 1000.0 * (1.0 + r_next - 0.001)) < 1e-9
+    assert info["fill_count"] == 1
+    assert info["turnover"] == pytest.approx(qty * fill_price / start_equity)
+    assert info["cost"] == pytest.approx(fill_fee / start_equity)
+    assert info["taker_fee_paid"] == pytest.approx(fill_fee)
+    assert info["equity"] == pytest.approx(expected_equity)
+    assert info["weight"] == pytest.approx(qty * close_price / expected_equity)
 
 
 def test_action_is_clipped_to_long_only():
     featured = build_features(make_frame())
-    env = BTCPositionEnv(featured, window=10, fee=0.001)
+    env = BTCPositionEnv(
+        featured,
+        window=10,
+        fee=0.001,
+        execution_config=ExecutionConfig(entry_order_type="market"),
+    )
     env.reset(seed=0)
     _obs, _r, _term, _tr, info = env.step([3.0])
-    assert info["weight"] == 1.0
+    assert info["fill_count"] == 1
+    assert 0.9 < info["weight"] <= 1.0
     assert info["turnover"] <= 1.0
     env.reset(seed=0)
     _obs, _r, _term, _tr, info = env.step([-2.0])
@@ -115,7 +138,12 @@ def test_action_is_clipped_to_long_only():
 
 def test_history_length_and_equity_path():
     featured = build_features(make_frame())
-    env = BTCPositionEnv(featured, window=10, fee=0.001)
+    env = BTCPositionEnv(
+        featured,
+        window=10,
+        fee=0.001,
+        execution_config=ExecutionConfig(entry_order_type="market"),
+    )
     env.reset(seed=0)
     done = False
     while not done:
@@ -132,13 +160,32 @@ def test_history_length_and_equity_path():
 
 
 def test_action_smoothing_limits_daily_move():
-    featured = build_features(make_frame())
-    env = BTCPositionEnv(featured, window=10, action_smoothing=0.2)
+    frame = make_frame()
+    # Fill at the prior close so the expected quantity is exact.
+    frame["open"] = frame["close"].shift(1).fillna(frame["close"].iloc[0])
+    featured = build_features(frame)
+    env = BTCPositionEnv(
+        featured,
+        window=10,
+        fee=0.0,
+        action_smoothing=0.2,
+        execution_config=ExecutionConfig(
+            maker_fee=0.0, taker_fee=0.0, entry_order_type="market"
+        ),
+    )
     env.reset(seed=0)
+    start_equity = env.equity
+    decision_price = env.close[env.t]
     env.step([1.0])
-    assert abs(env.weight - 0.2) < 1e-9
+    assert abs(env.btc_qty - 0.2 * start_equity / decision_price) < 1e-6
+    assert env.turnovers[-1] <= 0.2 + 1e-9
+
+    w_prev = env.weight
+    equity_before = env.equity
+    decision_price = env.close[env.t]
+    expected_target = w_prev + 0.2 * (1.0 - w_prev)
     env.step([1.0])
-    assert abs(env.weight - 0.36) < 1e-9
+    assert abs(env.btc_qty - expected_target * equity_before / decision_price) < 1e-6
     assert env.turnovers[-1] <= 0.2 + 1e-9
 
 

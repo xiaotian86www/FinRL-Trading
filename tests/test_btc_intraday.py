@@ -20,6 +20,7 @@ from btc_env import (  # noqa: E402
     feature_columns,
     periods_per_year,
 )
+from execution import ExecutionConfig  # noqa: E402
 from scripts.rl_btc_backtest import (  # noqa: E402
     COMPACT_DAILY_FEATURES,
     COMPACT_INTRADAY_FEATURES,
@@ -120,21 +121,29 @@ def test_no_trade_band_suppresses_small_rebalances():
     env = BTCPositionEnv(
         scaled,
         window=32,
-        fee=0.001,
+        fee=0.0,
         feature_cols=cols,
         action_smoothing=0.1,
         rebalance_threshold=0.05,
+        execution_config=ExecutionConfig(
+            maker_fee=0.0, taker_fee=0.0, entry_order_type="market"
+        ),
     )
     env.reset(seed=0)
-    env.weight = 0.5
+    info = None
+    for _ in range(35):
+        _, _, _, _, info = env.step(np.array([1.0], dtype=np.float32))
+    held_weight = info["weight"]
+    assert held_weight > 0.9
+
     # a 3% weight request is inside the 5% band -> no trade
-    _, _, _, _, info = env.step(np.array([0.53], dtype=np.float32))
+    _, _, _, _, info = env.step(np.array([min(held_weight + 0.03, 1.0)], dtype=np.float32))
     assert info["turnover"] == 0.0
-    assert abs(info["weight"] - 0.5) < 0.01
+    assert abs(info["weight"] - held_weight) < 0.01
 
     # a full exit is far outside the band and must trade (one smoothing step)
     _, _, _, _, info = env.step(np.array([0.0], dtype=np.float32))
-    assert 0.04 < info["turnover"] < 0.1
+    assert 0.04 < info["turnover"] < 0.12
 
 
 def test_no_trade_band_rejects_invalid_values():
@@ -162,6 +171,7 @@ def test_decision_interval_limits_rebalances():
         feature_cols=cols,
         action_smoothing=1.0,
         decision_interval=4,
+        execution_config=ExecutionConfig(entry_order_type="market"),
     )
     env.reset(seed=0)
     _, _, _, _, info = env.step(np.array([1.0], dtype=np.float32))
@@ -311,6 +321,9 @@ def test_reset_restarts_the_decision_phase():
         feature_cols=cols,
         action_smoothing=1.0,
         decision_interval=4,
+        execution_config=ExecutionConfig(
+            maker_fee=0.0, taker_fee=0.0, entry_order_type="market"
+        ),
     )
     env.reset(seed=0)
     env.step(np.array([1.0], dtype=np.float32))  # decision bar

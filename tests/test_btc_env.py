@@ -170,6 +170,58 @@ def test_metrics_and_weight_simulation():
     assert abs((sim["returns"] + 1).prod() - 1 - expected) < 1e-12
 
 
+def test_build_features_accepts_a_column_subset():
+    frame = make_frame()
+    full = build_features(frame)
+    subset = ["rsi14", "ret1", "dow_sin"]
+    part = build_features(frame, columns=subset)
+
+    assert list(part.columns[-len(subset) :]) == subset
+    assert "macd_hist" not in part.columns and "trend50" not in part.columns
+    assert "close" in part.columns and "date" in part.columns
+    assert not part[subset].isna().any().any()
+    # Calendar-only selections need no warm-up at all.
+    cal = build_features(frame, columns=["dow_sin", "dow_cos"])
+    assert len(cal) == len(frame)
+    # Where the two builds overlap the values agree with the full build.
+    overlap = part[part["date"] >= full["date"].iloc[0]]
+    assert np.allclose(overlap[subset].to_numpy(), full[subset].to_numpy())
+
+    also = build_features(frame, columns="ret1, rsi14")
+    assert list(also.columns[-2:]) == ["ret1", "rsi14"]
+
+    for bad in ("", "ret1,nope", ["ret1", "ret1"]):
+        try:
+            build_features(frame, columns=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for columns={bad!r}")
+
+
+def test_build_features_window_consumes_the_warmup_internally():
+    frame = make_frame()
+    full = build_features(frame)
+    start = full["date"].iloc[60]
+    end = full["date"].iloc[200]
+    part = build_features(frame, start=start, end=end)
+
+    assert part["date"].iloc[0] == start
+    assert part["date"].iloc[-1] == full["date"].iloc[199]
+    assert len(part) == 140
+    assert (part["date"] < end).all()
+    assert np.allclose(part[FEATURE_COLUMNS].to_numpy(), full[FEATURE_COLUMNS].to_numpy()[60:200])
+
+    # Too little history before start is an error, not a silently shorter window.
+    late = frame.loc[frame["date"] >= start]
+    try:
+        build_features(late, start=start)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError when the frame cannot warm up")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

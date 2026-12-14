@@ -1,4 +1,4 @@
-"""Tests for the reward config, trade log and multi-seed helpers."""
+"""Tests for the reward config, trade-close terms and multi-seed helpers."""
 from __future__ import annotations
 
 import sys
@@ -51,43 +51,102 @@ def test_reward_config_rejects_bad_values():
     with pytest.raises(ValueError):
         RewardConfig(scaling=0.0)
     with pytest.raises(ValueError):
+        RewardConfig(turnover_penalty_in=-1.0)
+    with pytest.raises(ValueError):
         RewardConfig(drawdown_penalty=-1.0)
     with pytest.raises(ValueError):
         RewardConfig(tail_quantile=0.75)
     with pytest.raises(ValueError):
         RewardConfig(tail_window=5)
     with pytest.raises(ValueError):
-        RewardConfig(net_clip=1.5)
+        RewardConfig(time_penalty=1.0, target_bars=0)
+    with pytest.raises(ValueError):
+        RewardConfig(ruin_threshold=1.0)
+    with pytest.raises(ValueError):
+        RewardConfig(net_floor=-1.0)
+    with pytest.raises(ValueError):
+        RewardConfig(net_floor=-0.5, net_ceiling=-0.6)
     assert RewardConfig().is_shaped is False
-    assert RewardConfig(drawdown_penalty=1.0).is_shaped is True
+    assert RewardConfig().mode == "r0"
+    assert RewardConfig(drawdown_penalty=1.0).mode == "r1_risk"
+    assert RewardConfig(turnover_penalty_in=0.1).mode == "r2_cost_aware"
 
 
-def test_r0_reward_is_scaled_log_return():
+def test_base_reward_floors_near_ruin_and_caps_upside():
     env = make_env()
     reward = env._reward(0.01, 0.0)
-    assert reward == pytest.approx(10.0 * np.log1p(0.01))
-    assert len(env.return_window) == 1
+    assert reward.base == pytest.approx(10.0 * np.log1p(0.01))
+    assert reward.total == pytest.approx(reward.base)
+
+    ruin = env._reward(-2.0, 0.0)
+    assert ruin.base == pytest.approx(10.0 * np.log1p(-0.999))
+    cap = env._reward(2.0, 0.0)
+    assert cap.base == pytest.approx(10.0 * np.log1p(1.0))
 
 
-def test_drawdown_penalty_only_charges_a_new_drawdown():
-    env = make_env(reward_config=RewardConfig(drawdown_penalty=10.0))
-    assert env._reward(0.0, 0.10) == pytest.approx(-1.0)
-    # Drawdown improved: no new penalty.
-    assert env._reward(0.0, 0.05) == pytest.approx(0.0)
-    # New drawdown of 0.15 from the improved level.
-    assert env._reward(0.0, 0.20) == pytest.approx(-1.5)
-
-
-def test_tail_penalty_uses_only_prior_returns():
+def test_turnover_penalty_is_asymmetric():
     env = make_env(
-        reward_config=RewardConfig(tail_penalty=10.0, tail_quantile=0.05, tail_window=20)
+        reward_config=RewardConfig(turnover_penalty_in=10.0, turnover_penalty_out=1.0)
     )
-    env.return_window.extend([-0.10] * 20)
-    # The rolling 5% quantile is -0.10 and net=0 is above it.
-    assert env._reward(0.0, 0.0) == pytest.approx(0.0)
-    env.return_window.clear()
-    env.return_window.extend([-0.10] * 20)
-    assert env._reward(-0.15, 0.0) == pytest.approx(10.0 * np.log1p(-0.15) - 0.5)
+    assert env._reward(0.0, 0.0, target_delta=0.10).turnover == pytest.approx(-1.0)
+    assert env._reward(0.0, 0.0, target_delta=-0.10).turnover == pytest.approx(-0.1)
+    assert env._reward(0.0, 0.0, target_delta=0.0).turnover == 0.0
+
+
+def test_drawdown_penalty_charges_level_and_duration():
+    env = make_env(
+        reward_config=RewardConfig(
+            drawdown_penalty=10.0,
+            drawdown_duration_penalty=2.0,
+            dd_threshold=0.2,
+        )
+    )
+    assert env._reward(0.0, 0.10).total == pytest.approx(0.0)
+    first = env._reward(0.0, 0.30)
+    assert first.drawdown == pytest.approx(-3.0)  # 10 * (0.30 - 0.20) + 2
+    second = env._reward(0.0, 0.30)
+    assert second.drawdown == pytest.approx(-3.0)
+    assert env._reward(0.0, 0.05).drawdown == pytest.approx(0.0)
+    assert env.drawdown_bars == 0
+
+
+def test_trade_close_mae_and_time_are_charged_once():
+    env = make_env(
+        reward_config=RewardConfig(mae_penalty=10.0, time_penalty=1.0, target_bars=2)
+    )
+    env._credit_trade_close(-0.05, -0.10, 5)
+    reward = env._reward(0.0, 0.0)
+    assert reward.mae == pytest.approx(-1.0)
+    assert reward.time == pytest.approx(-1.5)
+    # The pending trade charge is consumed by exactly one bar.
+    assert env._reward(0.0, 0.0).mae == 0.0
+
+
+def test_trade_tail_uses_only_prior_trade_returns():
+    env = make_env(
+        reward_config=RewardConfig(tail_penalty=10.0, tail_window=20, tail_quantile=0.05)
+    )
+    env.trade_return_window.extend([-0.10] * 20)
+    env._credit_trade_close(-0.15, 0.0, 2)
+    reward = env._reward(0.0, 0.0)
+    assert reward.tail == pytest.approx(-0.5)
+    # The current trade was appended after the quantile was taken.
+    assert len(env.trade_return_window) == 20
+    assert env.trade_return_window[-1] == pytest.approx(-0.15)
+
+
+def test_ruin_reward_and_episode_termination():
+    env = make_env(reward_config=RewardConfig(ruin_penalty=5.0, ruin_threshold=0.1))
+    assert env._reward(0.0, 0.0, ruined=True).ruin == pytest.approx(-5.0)
+
+    env.reset(seed=0)
+    env.cash = 50.0
+    env.equity = 50.0
+    _obs, reward, terminated, _truncated, info = env.step([0.0])
+    assert terminated is True
+    assert info["bankrupt"] is True
+    assert info["reward_ruin"] == pytest.approx(-5.0)
+    assert reward == pytest.approx(-5.0)
 
 
 def test_trade_log_records_a_round_trip():
@@ -141,6 +200,33 @@ def test_history_marks_an_open_trade_at_the_last_close():
     assert trades.iloc[0]["status"] == "open"
     assert trades.iloc[0]["exit_reason"] == "episode_end"
     assert trades.iloc[0]["exit_price"] == pytest.approx(env.close[-1])
+
+
+def test_history_contains_reward_components_that_sum_to_reward():
+    env = make_env(
+        fee=0.0,
+        execution_config=ExecutionConfig(
+            maker_fee=0.0, taker_fee=0.0, entry_order_type="market"
+        ),
+        reward_config=RewardConfig(turnover_penalty_in=0.2),
+    )
+    env.reset(seed=0)
+    _obs, reward, _terminated, _truncated, _info = env.step([1.0])
+    history = env.history()
+    row = history.iloc[0]
+    components = row[
+        [
+            "reward_base",
+            "reward_turnover",
+            "reward_drawdown",
+            "reward_tail",
+            "reward_mae",
+            "reward_time",
+            "reward_ruin",
+        ]
+    ].astype(float)
+    assert components.sum() == pytest.approx(reward)
+    assert row["reward"] == pytest.approx(reward)
 
 
 def test_trade_metrics_handles_empty_and_wins():
@@ -208,9 +294,34 @@ def test_parse_seeds_and_reward_config():
     assert parse_seeds("1, 2,3") == [1, 2, 3]
     with pytest.raises(SystemExit):
         parse_seeds("1,1")
-    args = Namespace(reward_drawdown_penalty=2.0, reward_tail_penalty=0.5, reward_tail_quantile=0.1)
+
+    args = Namespace(
+        reward_turnover_in=0.3,
+        reward_turnover_out=0.1,
+        reward_drawdown_penalty=2.0,
+        reward_tail_penalty=0.5,
+        reward_tail_quantile=0.1,
+        reward_tail_window=50,
+        reward_mae_penalty=3.0,
+        reward_time_penalty=1.0,
+        reward_target_bars=8,
+        reward_ruin_penalty=7.0,
+        reward_ruin_threshold=0.2,
+        reward_net_floor=-0.99,
+        reward_net_ceiling=0.9,
+    )
     cfg = build_reward_config(args)
+    assert cfg.turnover_penalty_in == 0.3
+    assert cfg.turnover_penalty_out == 0.1
     assert cfg.drawdown_penalty == 2.0
     assert cfg.tail_penalty == 0.5
     assert cfg.tail_quantile == 0.1
-    assert cfg.is_shaped
+    assert cfg.tail_window == 50
+    assert cfg.mae_penalty == 3.0
+    assert cfg.time_penalty == 1.0
+    assert cfg.target_bars == 8
+    assert cfg.ruin_penalty == 7.0
+    assert cfg.ruin_threshold == 0.2
+    assert cfg.net_floor == -0.99
+    assert cfg.net_ceiling == 0.9
+    assert cfg.mode == "r2_cost_aware"

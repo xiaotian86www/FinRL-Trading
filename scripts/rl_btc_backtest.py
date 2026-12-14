@@ -238,11 +238,22 @@ def parse_args() -> argparse.Namespace:
         help="re-place a resting entry only when the target moves more than this",
     )
     p.add_argument("--initial-cash", type=float, default=100_000.0)
-    p.add_argument("--reward-drawdown-penalty", type=float, default=0.0, help="R1 lambda_dd: penalty per new drawdown unit")
-    p.add_argument("--reward-tail-penalty", type=float, default=0.0, help="R1 lambda_tail: penalty per tail shortfall unit")
-    p.add_argument("--reward-tail-quantile", type=float, default=0.05, help="rolling quantile used by the tail penalty")
-    p.add_argument("--reward-tail-window", type=int, default=500, help="rolling window in bars for the tail penalty")
-    p.add_argument("--reward-net-clip", type=float, default=0.5, help="clip net returns before log1p")
+    p.add_argument("--reward-scaling", type=float, default=10.0, help="scale applied to log1p(net return)")
+    p.add_argument("--reward-turnover-in", type=float, default=0.02, help="penalty per unit of rising target weight")
+    p.add_argument("--reward-turnover-out", type=float, default=0.005, help="penalty per unit of falling target weight (cheaper exits)")
+    p.add_argument("--reward-drawdown-penalty", type=float, default=0.0, help="penalty per unit of drawdown above the threshold")
+    p.add_argument("--reward-drawdown-duration-penalty", type=float, default=0.0, help="penalty per bar spent above the drawdown threshold")
+    p.add_argument("--reward-dd-threshold", type=float, default=0.2, help="drawdown level at which drawdown penalties start")
+    p.add_argument("--reward-tail-penalty", type=float, default=0.0, help="trade-close CVaR penalty per shortfall below the trade-return quantile")
+    p.add_argument("--reward-tail-quantile", type=float, default=0.05, help="quantile of prior closed-trade returns used by the tail penalty")
+    p.add_argument("--reward-tail-window", type=int, default=200, help="closed trades kept for the trade-return tail quantile")
+    p.add_argument("--reward-mae-penalty", type=float, default=0.0, help="trade-close penalty per unit of adverse excursion")
+    p.add_argument("--reward-time-penalty", type=float, default=0.0, help="trade-close penalty per target_bars of excess holding time")
+    p.add_argument("--reward-target-bars", type=int, default=0, help="holding-time target used by --reward-time-penalty")
+    p.add_argument("--reward-ruin-penalty", type=float, default=5.0, help="terminal penalty when equity falls below the ruin threshold")
+    p.add_argument("--reward-ruin-threshold", type=float, default=0.1, help="ruin when equity <= this fraction of initial cash (0 disables)")
+    p.add_argument("--reward-net-floor", type=float, default=-0.999, help="lower clip applied to net returns before log1p")
+    p.add_argument("--reward-net-ceiling", type=float, default=1.0, help="upper clip applied to net returns before log1p")
     p.add_argument("--bootstrap", type=int, default=200, help="block-bootstrap resamples (0 disables)")
     p.add_argument("--bootstrap-block", type=int, default=0, help="block length in bars (0 = n^(1/3))")
     p.add_argument("--no-stress", dest="stress", action="store_false", help="skip fee/delay/slippage stress tests")
@@ -308,14 +319,26 @@ def build_execution_config(
 
 
 def build_reward_config(args: argparse.Namespace) -> RewardConfig:
-    """Build the R0/R1 reward config from CLI arguments."""
+    """Build the cost-aware reward config from CLI arguments."""
     return RewardConfig(
         scaling=getattr(args, "reward_scaling", 10.0),
+        turnover_penalty_in=getattr(args, "reward_turnover_in", 0.02),
+        turnover_penalty_out=getattr(args, "reward_turnover_out", 0.005),
         drawdown_penalty=getattr(args, "reward_drawdown_penalty", 0.0),
+        drawdown_duration_penalty=getattr(
+            args, "reward_drawdown_duration_penalty", 0.0
+        ),
+        dd_threshold=getattr(args, "reward_dd_threshold", 0.2),
         tail_penalty=getattr(args, "reward_tail_penalty", 0.0),
         tail_quantile=getattr(args, "reward_tail_quantile", 0.05),
-        tail_window=getattr(args, "reward_tail_window", 500),
-        net_clip=getattr(args, "reward_net_clip", 0.5),
+        tail_window=getattr(args, "reward_tail_window", 200),
+        mae_penalty=getattr(args, "reward_mae_penalty", 0.0),
+        time_penalty=getattr(args, "reward_time_penalty", 0.0),
+        target_bars=getattr(args, "reward_target_bars", 0),
+        ruin_penalty=getattr(args, "reward_ruin_penalty", 5.0),
+        ruin_threshold=getattr(args, "reward_ruin_threshold", 0.1),
+        net_floor=getattr(args, "reward_net_floor", -0.999),
+        net_ceiling=getattr(args, "reward_net_ceiling", 1.0),
     )
 
 
@@ -725,8 +748,15 @@ def _summary_header(summary: dict) -> list[str]:
         ),
         f"- execution delay: {cfg.get('execution_delay_bars', 0)} bar(s)",
         f"- reward: {cfg['reward']['mode']} (scaling {cfg['reward']['scaling']:g}, "
-        f"dd penalty {cfg['reward']['drawdown_penalty']:g}, tail penalty {cfg['reward']['tail_penalty']:g}, "
-        f"tail window {cfg['reward']['tail_window']} bars)",
+        f"net [{cfg['reward']['net_floor']:g}, {cfg['reward']['net_ceiling']:g}])",
+        f"- reward terms: turnover in/out {cfg['reward']['turnover_penalty_in']:g}/"
+        f"{cfg['reward']['turnover_penalty_out']:g}, dd {cfg['reward']['drawdown_penalty']:g} "
+        f"above {cfg['reward']['dd_threshold']:.2%} (+duration "
+        f"{cfg['reward']['drawdown_duration_penalty']:g}), tail "
+        f"{cfg['reward']['tail_penalty']:g} over {cfg['reward']['tail_window']} trades, "
+        f"mae {cfg['reward']['mae_penalty']:g}, time {cfg['reward']['time_penalty']:g}/"
+        f"{cfg['reward']['target_bars']} bars, ruin {cfg['reward']['ruin_penalty']:g} "
+        f"at {cfg['reward']['ruin_threshold']:.2%}",
         f"- window: {cfg['window']} bars; episode length: {cfg['episode_length']} bars",
         f"- rebalance: every {cfg['decision_interval']} bar(s), no-trade band "
         f"{cfg['rebalance_threshold']:.2%}, action smoothing {cfg['action_smoothing']:g}",
@@ -951,7 +981,11 @@ def run_seed(
     full_prices = test["close"].to_numpy(dtype=float)
     eval_start = args.window - 1
     prices = full_prices[eval_start:]
-    bh_returns = buy_and_hold_returns(prices, args.fee)
+    # Ruin can terminate the RL episode before the end of the test window.  In
+    # that case compare against benchmarks over the same realised bars, not the
+    # full test set.
+    n_eval = len(history)
+    bh_returns = buy_and_hold_returns(prices, args.fee)[:n_eval]
     bh_metrics = metrics_from_returns(pd.Series(bh_returns), periods_per_year=periods_per_year_value)
     bh_metrics["avg_exposure"] = 1.0
     bh_metrics["turnover_per_year"] = 1.0 / years
@@ -961,8 +995,8 @@ def run_seed(
     context = raw if args.test_end is None or args.test_end == "" else raw.loc[raw["date"] < pd.Timestamp(args.test_end)]
     context_prices = context["close"].to_numpy(dtype=float)
     ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)[-(len(test) - 1) :]
-    ma_targets = ma_all[eval_start:]
-    ma_sim = simulate_target_weights(prices, ma_targets, args.fee)
+    ma_targets = ma_all[eval_start:][:n_eval]
+    ma_sim = simulate_target_weights(prices[: n_eval + 1], ma_targets, args.fee)
     ma_metrics = metrics_from_returns(pd.Series(ma_sim["returns"]), periods_per_year=periods_per_year_value)
     ma_metrics["avg_exposure"] = float(ma_targets.mean())
     ma_metrics["avg_turnover_per_bar"] = float(ma_sim["turnovers"].mean())
@@ -1097,15 +1131,7 @@ def run_seed(
                 "fill_buffer_bps": exec_cfg.fill_buffer_bps,
                 "order_refresh_threshold": exec_cfg.order_refresh_threshold,
             },
-            "reward": {
-                "mode": "r1" if reward_cfg.is_shaped else "r0",
-                "scaling": reward_cfg.scaling,
-                "drawdown_penalty": reward_cfg.drawdown_penalty,
-                "tail_penalty": reward_cfg.tail_penalty,
-                "tail_quantile": reward_cfg.tail_quantile,
-                "tail_window": reward_cfg.tail_window,
-                "net_clip": reward_cfg.net_clip,
-            },
+            "reward": {"mode": reward_cfg.mode, **reward_cfg.as_dict()},
             "initial_cash": args.initial_cash,
             "learning_rate": args.learning_rate,
             "ent_coef": args.ent_coef,
@@ -1249,8 +1275,10 @@ def write_aggregate_report(summary: dict, path: Path) -> None:
         f"- train: {summary['windows']['train']}",
         f"- test: {summary['windows']['test']} (out of sample)",
         f"- seeds: {', '.join(str(s) for s in cfg['seeds'])} ({cfg['n_seeds']} runs)",
-        f"- reward: {cfg['reward']['mode']} (dd penalty {cfg['reward']['drawdown_penalty']:g}, "
-        f"tail penalty {cfg['reward']['tail_penalty']:g})",
+        f"- reward: {cfg['reward']['mode']} (turnover in/out "
+        f"{cfg['reward']['turnover_penalty_in']:g}/{cfg['reward']['turnover_penalty_out']:g}, "
+        f"dd {cfg['reward']['drawdown_penalty']:g}, tail {cfg['reward']['tail_penalty']:g}, "
+        f"ruin {cfg['reward']['ruin_penalty']:g} at {cfg['reward']['ruin_threshold']:.2%})",
         f"- execution: entry {cfg['execution']['entry_order_type']}, "
         f"maker {cfg['execution']['maker_fee']:.4%}, taker {cfg['execution']['taker_fee']:.4%}, "
         f"delay {cfg['execution_delay_bars']} bar(s)",

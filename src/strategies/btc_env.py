@@ -9,8 +9,10 @@ Observation (1-D float32):
     window * n_features past features (oldest first) + current weight
 
 Reward:
-    log1p(net_return) * reward_scaling, where
-    net_return = equity[t+1] / equity[t] - 1
+    scaling * log1p(clip(net_return, -net_clip, net_clip)), where
+    net_return = equity[t+1] / equity[t] - 1.  RewardConfig can additionally
+    charge a new-drawdown penalty and a tail-loss penalty (R1); both default to
+    zero, which reproduces R0.
 
 The action is a target weight.  An :class:`OrderEngine` turns it into a
 limit entry, market reduction or protective stop, matched against the next
@@ -21,6 +23,7 @@ orders decided at close[t] are matched on bar t+1.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,8 +32,10 @@ from gymnasium import Env, spaces
 
 try:  # package import
     from .execution import EPS, ExecutionConfig, Fill, OrderEngine
+    from .reward import RewardConfig
 except ImportError:  # top-level import used by scripts and tests
     from execution import EPS, ExecutionConfig, Fill, OrderEngine
+    from reward import RewardConfig
 
 TRADING_DAYS = 365  # crypto trades every day; used for annualisation only
 MINUTES_PER_DAY = 1440
@@ -441,7 +446,7 @@ class BTCPositionEnv(Env):
     fee : default maker and taker fee rate on traded notional (0.001 = 10 bps).
     initial_cash : starting equity.
     execution_config : order rules and fees; defaults to `fee` for both sides.
-    reward_scaling : multiplier on log1p(net return).
+    reward_config : reward coefficients; defaults to R0 (plain log1p return).
     random_start / episode_length : training-time episode sampling.  With
         random_start=True each reset starts at a random bar and runs
         episode_length steps, which exposes PPO to many market regimes.
@@ -457,7 +462,7 @@ class BTCPositionEnv(Env):
         window: int = 10,
         fee: float = 0.001,
         initial_cash: float = 100_000.0,
-        reward_scaling: float = 10.0,
+        reward_config: RewardConfig | None = None,
         random_start: bool = False,
         episode_length: int | None = None,
         feature_cols: list[str] | None = None,
@@ -479,7 +484,7 @@ class BTCPositionEnv(Env):
         self.window = int(window)
         self.fee = float(fee)
         self.initial_cash = float(initial_cash)
-        self.reward_scaling = float(reward_scaling)
+        self.reward_config = reward_config or RewardConfig()
         self.random_start = bool(random_start)
         self.episode_length = None if episode_length is None else int(episode_length)
         self.feature_cols = list(feature_cols or FEATURE_COLUMNS)
@@ -548,7 +553,13 @@ class BTCPositionEnv(Env):
         self.record_dates: list[pd.Timestamp] = []
         self.equities: list[float] = []
         self.btc_returns: list[float] = []
+        self.drawdowns: list[float] = []
+        self.rewards: list[float] = []
+        self.peak_equity = self.initial_cash
+        self.prev_drawdown = 0.0
+        self.return_window: deque[float] = deque(maxlen=self.reward_config.tail_window)
         self._reset_execution_book()
+        self._reset_trade_book()
 
     # ------------------------------------------------------------------ gym API
     def _reset_execution_book(self) -> None:
@@ -567,7 +578,60 @@ class BTCPositionEnv(Env):
         self.taker_fees: list[float] = []
         self.engine.reset()
 
-    def _apply_fill(self, fill: Fill) -> None:
+    def _reset_trade_book(self) -> None:
+        """Clear the round-trip trade log (a trade = one continuous long)."""
+        self.trades: list[dict] = []
+        self._trade: dict | None = None
+        self._next_trade_id = 1
+
+    def _close_trade(self, mark_price: float, bar_index: int, reason: str, *, mark: bool = False) -> None:
+        trade = self._trade
+        if trade is None or trade["qty_bought"] <= EPS:
+            self._trade = None
+            return
+        qty_open = max(0.0, trade["qty_bought"] - trade["qty_sold"])
+        if mark and qty_open > 0.0:
+            trade["cash_in"] += qty_open * mark_price
+            trade["qty_sold"] += qty_open
+            trade["exit_notional"] += qty_open * mark_price
+            status = "open"
+        else:
+            status = "closed"
+        pnl = trade["cash_in"] - trade["cash_out"]
+        qty_bought = trade["qty_bought"]
+        qty_sold = trade["qty_sold"]
+        self.trades.append(
+            {
+                "trade_id": trade["trade_id"],
+                "status": status,
+                "entry_date": trade["entry_date"],
+                "exit_date": self.dates[bar_index],
+                "entry_price": trade["entry_notional"] / qty_bought,
+                "exit_price": trade["exit_notional"] / qty_sold if qty_sold > EPS else mark_price,
+                "qty": qty_bought,
+                "pnl": pnl,
+                "return_pct": pnl / trade["cash_out"] if trade["cash_out"] > EPS else 0.0,
+                "fees": trade["fees"],
+                "bars_held": max(1, bar_index - trade["entry_bar"] + 1),
+                "mae": trade["mae"],
+                "mfe": trade["mfe"],
+                "n_fills": trade["n_fills"],
+                "exit_reason": reason,
+            }
+        )
+        self._trade = None
+
+    def _update_trade_excursion(self, low: float, high: float) -> None:
+        trade = self._trade
+        if trade is None or trade["qty_bought"] <= EPS:
+            return
+        entry = trade["entry_notional"] / trade["qty_bought"]
+        if entry <= 0.0:
+            return
+        trade["mae"] = min(trade["mae"], low / entry - 1.0)
+        trade["mfe"] = max(trade["mfe"], high / entry - 1.0)
+
+    def _apply_fill(self, fill: Fill, bar_index: int) -> None:
         """Apply one full fill to cash, BTC quantity and average entry."""
         qty = float(fill.qty)
         if qty <= 0.0:
@@ -592,6 +656,32 @@ class BTCPositionEnv(Env):
             )
             self.btc_qty = new_qty
             self.cash -= cost
+            if self._trade is None:
+                self._trade = {
+                    "trade_id": self._next_trade_id,
+                    "entry_date": self.dates[bar_index],
+                    "entry_bar": bar_index,
+                    "entry_notional": 0.0,
+                    "entry_fee": 0.0,
+                    "exit_notional": 0.0,
+                    "exit_fee": 0.0,
+                    "cash_out": 0.0,
+                    "cash_in": 0.0,
+                    "qty_bought": 0.0,
+                    "qty_sold": 0.0,
+                    "fees": 0.0,
+                    "mae": 0.0,
+                    "mfe": 0.0,
+                    "n_fills": 0,
+                }
+                self._next_trade_id += 1
+            trade = self._trade
+            trade["entry_notional"] += qty * fill.price
+            trade["entry_fee"] += fill.fee
+            trade["cash_out"] += cost
+            trade["qty_bought"] += qty
+            trade["fees"] += fill.fee
+            trade["n_fills"] += 1
         else:
             original_qty = qty
             qty = min(qty, self.btc_qty)
@@ -604,14 +694,40 @@ class BTCPositionEnv(Env):
             self.realized_pnl += (fill.price - self.avg_entry) * qty - fill.fee
             self.cash += proceeds
             self.btc_qty -= qty
+            if self._trade is not None:
+                trade = self._trade
+                trade["exit_notional"] += qty * fill.price
+                trade["exit_fee"] += fill.fee
+                trade["cash_in"] += proceeds
+                trade["qty_sold"] += qty
+                trade["fees"] += fill.fee
+                trade["n_fills"] += 1
             if self.btc_qty <= EPS:
                 self.btc_qty = 0.0
                 self.avg_entry = 0.0
+                self._close_trade(fill.price, bar_index, fill.tag)
 
     def _obs(self) -> np.ndarray:
         rows = self.features[self.t - self.window + 1 : self.t + 1]
         obs = np.concatenate([rows.reshape(-1), np.array([self.weight], dtype=np.float32)])
         return obs.astype(np.float32)
+
+    def _reward(self, net: float, drawdown: float) -> float:
+        """R0 log utility plus optional R1 drawdown/tail penalties."""
+        cfg = self.reward_config
+        clipped = float(np.clip(net, -cfg.net_clip, cfg.net_clip))
+        reward = cfg.scaling * float(np.log1p(clipped))
+        if cfg.drawdown_penalty > 0.0:
+            reward -= cfg.drawdown_penalty * max(0.0, drawdown - self.prev_drawdown)
+        if cfg.tail_penalty > 0.0:
+            min_obs = min(30, cfg.tail_window)
+            if len(self.return_window) >= min_obs:
+                threshold = float(np.quantile(np.asarray(self.return_window), cfg.tail_quantile))
+                reward -= cfg.tail_penalty * max(0.0, threshold - net)
+        self.return_window.append(float(net))
+        self.peak_equity = max(self.peak_equity, self.equity)
+        self.prev_drawdown = drawdown
+        return float(reward)
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
@@ -629,6 +745,7 @@ class BTCPositionEnv(Env):
         self.equity = self.initial_cash
         self.weight = 0.0
         self._reset_execution_book()
+        self._reset_trade_book()
         self.returns = []
         self.gross_returns = []
         self.costs = []
@@ -637,6 +754,11 @@ class BTCPositionEnv(Env):
         self.record_dates = []
         self.equities = []
         self.btc_returns = []
+        self.drawdowns = []
+        self.rewards = []
+        self.peak_equity = self.initial_cash
+        self.prev_drawdown = 0.0
+        self.return_window.clear()
         return self._obs(), {}
 
     def step(self, action):
@@ -676,13 +798,14 @@ class BTCPositionEnv(Env):
         taker_total = 0.0
         notional = 0.0
         for fill in fills:
-            self._apply_fill(fill)
+            self._apply_fill(fill, self.t + 1)
             fee_total += fill.fee
             notional += fill.qty * fill.price
             if fill.maker:
                 maker_total += fill.fee
             else:
                 taker_total += fill.fee
+        self._update_trade_excursion(self.low[self.t + 1], self.high[self.t + 1])
         self.engine.sync_stop(self.btc_qty, self.avg_entry)
 
         self.t += 1
@@ -695,6 +818,9 @@ class BTCPositionEnv(Env):
         cost = fee_total / start_equity if start_equity > 0.0 else 0.0
         turnover = notional / start_equity if start_equity > 0.0 else 0.0
         gross = net + cost
+        peak = max(self.peak_equity, self.equity)
+        drawdown = 1.0 - self.equity / peak if peak > 0.0 else 0.0
+        reward = self._reward(net, drawdown)
         unrealized = (
             self.btc_qty * (self.close[self.t] - self.avg_entry) if self.btc_qty > 0.0 else 0.0
         )
@@ -707,6 +833,8 @@ class BTCPositionEnv(Env):
         self.record_dates.append(self.dates[self.t])
         self.equities.append(self.equity)
         self.btc_returns.append(r_next)
+        self.drawdowns.append(drawdown)
+        self.rewards.append(reward)
         self.cashs.append(self.cash)
         self.btc_qtys.append(self.btc_qty)
         self.avg_entries.append(self.avg_entry)
@@ -722,7 +850,6 @@ class BTCPositionEnv(Env):
             and self.episode_length is not None
             and self.t - self.episode_t0 >= self.episode_length
         )
-        reward = float(np.log1p(max(net, -0.999999)) * self.reward_scaling)
         info = {
             "date": _format_bar_date(self.dates[self.t]),
             "equity": self.equity,
@@ -741,6 +868,9 @@ class BTCPositionEnv(Env):
             "realized_pnl": self.realized_pnl,
             "unrealized_pnl": unrealized,
             "pending_orders": len(self.engine.pending),
+            "drawdown": drawdown,
+            "reward": reward,
+            "trade_id": self._trade["trade_id"] if self._trade is not None else 0,
         }
         return self._obs(), reward, terminated, truncated, info
 
@@ -750,6 +880,10 @@ class BTCPositionEnv(Env):
     # ------------------------------------------------------------- bookkeeping
     def history(self) -> pd.DataFrame:
         """Per-bar record of the last episode (dates are the return dates)."""
+        # A still-open position is marked at the last close so the trade log is
+        # complete; equity itself is unchanged by this reporting-only close.
+        if self._trade is not None:
+            self._close_trade(self.close[self.t], self.t, "episode_end", mark=True)
         data = {
             "date": self.record_dates,
             "equity": self.equities,
@@ -759,6 +893,8 @@ class BTCPositionEnv(Env):
             "transaction_cost": self.costs,
             "turnover": self.turnovers,
             "btc_return": self.btc_returns,
+            "drawdown": self.drawdowns,
+            "reward": self.rewards,
         }
         data.update(
             {
@@ -773,3 +909,32 @@ class BTCPositionEnv(Env):
             }
         )
         return pd.DataFrame(data)
+
+    def trade_log(self) -> pd.DataFrame:
+        """One row per continuous long position, including open mark-to-market."""
+        columns = [
+            "trade_id",
+            "status",
+            "entry_date",
+            "exit_date",
+            "entry_price",
+            "exit_price",
+            "qty",
+            "pnl",
+            "return_pct",
+            "fees",
+            "bars_held",
+            "mae",
+            "mfe",
+            "n_fills",
+            "exit_reason",
+        ]
+        rows = list(self.trades)
+        if self._trade is not None:
+            saved = self._trade
+            self._close_trade(self.close[self.t], self.t, "episode_end", mark=True)
+            rows.append(self.trades.pop())
+            self._trade = saved
+        if not rows:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame(rows, columns=columns)

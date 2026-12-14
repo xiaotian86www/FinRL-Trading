@@ -23,6 +23,8 @@ import json
 import random
 import sys
 import time
+from collections import deque
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +42,7 @@ from btc_env import (  # noqa: E402
     periods_per_year,
 )
 from execution import ExecutionConfig  # noqa: E402
+from reward import RewardConfig  # noqa: E402
 
 DEFAULT_DATA = ROOT / "data" / "crypto" / "BTCUSDT_1d.csv"
 # Binance interval labels for the bar sizes we can name; any other divisor of
@@ -119,8 +122,23 @@ def path_label(path: Path) -> str:
         return str(Path(path).resolve())
 
 
+def parse_seeds(value) -> list[int]:
+    """Accept a comma-separated string or an already-parsed sequence."""
+    if isinstance(value, (list, tuple)):
+        seeds = [int(v) for v in value]
+    else:
+        seeds = [int(part.strip()) for part in str(value).split(",") if part.strip()]
+    if not seeds:
+        raise SystemExit("at least one seed is required")
+    if len(set(seeds)) != len(seeds):
+        raise SystemExit(f"duplicate seeds: {seeds}")
+    return seeds
+
+
 def make_run_id(args: argparse.Namespace) -> str:
-    run_id = f"{time.strftime('%Y-%m-%d_%H%M%S')}_seed{args.seed}"
+    seeds = parse_seeds(getattr(args, "seeds", "42"))
+    seed_tag = str(seeds[0]) if len(seeds) == 1 else f"{seeds[0]}-{seeds[-1]}x{len(seeds)}"
+    run_id = f"{time.strftime('%Y-%m-%d_%H%M%S')}_seed{seed_tag}"
     if args.bar_minutes != 1440:
         run_id += f"_{args.bar_minutes}m"
     if args.action_smoothing != 1.0:
@@ -157,7 +175,12 @@ def parse_args() -> argparse.Namespace:
         help="test end boundary (exclusive; empty = last bar in the file)",
     )
     p.add_argument("--timesteps", type=int, default=100_000)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--seeds",
+        default="42",
+        help="comma-separated random seeds; each seed trains a separate model and the "
+        "run summary aggregates them (default: 42)",
+    )
     p.add_argument(
         "--features",
         default=None,
@@ -215,6 +238,21 @@ def parse_args() -> argparse.Namespace:
         help="re-place a resting entry only when the target moves more than this",
     )
     p.add_argument("--initial-cash", type=float, default=100_000.0)
+    p.add_argument("--reward-drawdown-penalty", type=float, default=0.0, help="R1 lambda_dd: penalty per new drawdown unit")
+    p.add_argument("--reward-tail-penalty", type=float, default=0.0, help="R1 lambda_tail: penalty per tail shortfall unit")
+    p.add_argument("--reward-tail-quantile", type=float, default=0.05, help="rolling quantile used by the tail penalty")
+    p.add_argument("--reward-tail-window", type=int, default=500, help="rolling window in bars for the tail penalty")
+    p.add_argument("--reward-net-clip", type=float, default=0.5, help="clip net returns before log1p")
+    p.add_argument("--bootstrap", type=int, default=200, help="block-bootstrap resamples (0 disables)")
+    p.add_argument("--bootstrap-block", type=int, default=0, help="block length in bars (0 = n^(1/3))")
+    p.add_argument("--no-stress", dest="stress", action="store_false", help="skip fee/delay/slippage stress tests")
+    p.set_defaults(stress=True)
+    p.add_argument(
+        "--execution-delay-bars",
+        type=int,
+        default=0,
+        help="baseline action delay in bars applied only during evaluation (default: 0)",
+    )
     p.add_argument("--learning-rate", type=float, default=3e-4)
     p.add_argument("--ent-coef", type=float, default=0.003)
     p.add_argument("--gamma", type=float, default=0.998, help="discount factor (default: 0.998)")
@@ -248,12 +286,14 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def build_execution_config(args: argparse.Namespace) -> ExecutionConfig:
+def build_execution_config(
+    args: argparse.Namespace, *, overrides: dict | None = None
+) -> ExecutionConfig:
     """Build the order-execution config shared by training and evaluation."""
     fee = float(getattr(args, "fee", 0.001))
     maker_fee = getattr(args, "maker_fee", None)
     taker_fee = getattr(args, "taker_fee", None)
-    return ExecutionConfig(
+    config = ExecutionConfig(
         maker_fee=fee if maker_fee is None else maker_fee,
         taker_fee=fee if taker_fee is None else taker_fee,
         entry_order_type=getattr(args, "entry_order_type", "limit"),
@@ -263,6 +303,19 @@ def build_execution_config(args: argparse.Namespace) -> ExecutionConfig:
         order_ttl=getattr(args, "order_ttl", 4),
         fill_buffer_bps=getattr(args, "fill_buffer_bps", 0.0),
         order_refresh_threshold=getattr(args, "order_refresh_threshold", 0.02),
+    )
+    return replace(config, **overrides) if overrides else config
+
+
+def build_reward_config(args: argparse.Namespace) -> RewardConfig:
+    """Build the R0/R1 reward config from CLI arguments."""
+    return RewardConfig(
+        scaling=getattr(args, "reward_scaling", 10.0),
+        drawdown_penalty=getattr(args, "reward_drawdown_penalty", 0.0),
+        tail_penalty=getattr(args, "reward_tail_penalty", 0.0),
+        tail_quantile=getattr(args, "reward_tail_quantile", 0.05),
+        tail_window=getattr(args, "reward_tail_window", 500),
+        net_clip=getattr(args, "reward_net_clip", 0.5),
     )
 
 
@@ -299,6 +352,18 @@ def resolve_timeframe(args: argparse.Namespace) -> tuple[Path, int, int]:
         build_execution_config(args)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    try:
+        build_reward_config(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if hasattr(args, "seeds"):
+        args.seeds = parse_seeds(args.seeds)
+    if getattr(args, "bootstrap", 0) < 0:
+        raise SystemExit("--bootstrap must be >= 0")
+    if getattr(args, "bootstrap_block", 0) < 0:
+        raise SystemExit("--bootstrap-block must be >= 0")
+    if getattr(args, "execution_delay_bars", 0) < 0:
+        raise SystemExit("--execution-delay-bars must be >= 0")
 
     if args.data is None:
         data_path = DEFAULT_DATA_BY_BAR.get(bar_minutes)
@@ -409,6 +474,105 @@ def metrics_from_returns(returns: pd.Series, periods_per_year: int = 365) -> dic
     }
 
 
+def trade_metrics(trades: pd.DataFrame) -> dict:
+    """Summarise round-trip trades (an open position is marked at the last close)."""
+    empty = {
+        "trades": 0,
+        "win_rate": 0.0,
+        "avg_return": 0.0,
+        "median_return": 0.0,
+        "avg_pnl": 0.0,
+        "profit_factor": None,
+        "expectancy": 0.0,
+        "avg_bars_held": 0.0,
+        "avg_mae": 0.0,
+        "avg_mfe": 0.0,
+        "avg_fees": 0.0,
+        "best_trade": 0.0,
+        "worst_trade": 0.0,
+        "open_trades": 0,
+    }
+    if trades is None or trades.empty:
+        return empty
+    pnl = trades["pnl"].astype(float)
+    ret = trades["return_pct"].astype(float)
+    wins = pnl[pnl > 0.0]
+    losses = pnl[pnl < 0.0]
+    gross_profit = float(wins.sum())
+    gross_loss = float(losses.sum())
+    return {
+        "trades": int(len(trades)),
+        "win_rate": float((pnl > 0.0).mean()),
+        "avg_return": float(ret.mean()),
+        "median_return": float(ret.median()),
+        "avg_pnl": float(pnl.mean()),
+        "profit_factor": gross_profit / abs(gross_loss) if gross_loss < 0.0 else None,
+        "expectancy": float(ret.mean()),
+        "avg_bars_held": float(trades["bars_held"].mean()),
+        "avg_mae": float(trades["mae"].mean()),
+        "avg_mfe": float(trades["mfe"].mean()),
+        "avg_fees": float(trades["fees"].mean()),
+        "best_trade": float(ret.max()),
+        "worst_trade": float(ret.min()),
+        "open_trades": int((trades["status"] == "open").sum()),
+    }
+
+
+def _bootstrap_metric_summary(values: np.ndarray) -> dict:
+    values = np.asarray(values, dtype=float)
+    return {
+        "mean": float(np.mean(values)),
+        "low": float(np.quantile(values, 0.025)),
+        "high": float(np.quantile(values, 0.975)),
+    }
+
+
+def block_bootstrap(
+    returns: pd.Series,
+    periods_per_year: int = 365,
+    n_boot: int = 200,
+    block_size: int = 0,
+    seed: int = 42,
+) -> dict | None:
+    """Circular block bootstrap for total return, Sharpe and max drawdown.
+
+    Overlapping blocks preserve local autocorrelation; the default block length
+    is n^(1/3), which keeps the resample cheap on 100k-bar test windows.
+    """
+    values = np.asarray(pd.Series(returns).dropna(), dtype=float)
+    n = len(values)
+    if n_boot <= 0 or n < 8:
+        return None
+    if block_size <= 0:
+        block_size = max(2, int(round(n ** (1.0 / 3.0))))
+    block_size = min(int(block_size), n)
+    n_blocks = int(np.ceil(n / block_size))
+    offsets = np.arange(block_size)
+    rng = np.random.default_rng(seed)
+
+    totals, sharpes, drawdowns, cvars = [], [], [], []
+    for _ in range(int(n_boot)):
+        starts = rng.integers(0, n, size=n_blocks)
+        idx = (starts[:, None] + offsets[None, :]) % n
+        sample = values[idx.ravel()[:n]]
+        growth = float(np.prod(1.0 + sample))
+        totals.append(growth - 1.0)
+        std = float(sample.std(ddof=1))
+        sharpes.append(float(sample.mean() / std * np.sqrt(periods_per_year)) if std > 0 else 0.0)
+        equity = np.cumprod(1.0 + sample)
+        drawdowns.append(float((equity / np.maximum.accumulate(equity) - 1.0).min()))
+        tail = np.quantile(sample, 0.05)
+        cvars.append(float(sample[sample <= tail].mean()) if np.any(sample <= tail) else 0.0)
+    return {
+        "n_boot": int(n_boot),
+        "block_size": int(block_size),
+        "total_return": _bootstrap_metric_summary(np.asarray(totals)),
+        "sharpe": _bootstrap_metric_summary(np.asarray(sharpes)),
+        "max_drawdown": _bootstrap_metric_summary(np.asarray(drawdowns)),
+        "cvar_5": _bootstrap_metric_summary(np.asarray(cvars)),
+    }
+
+
 def simulate_target_weights(prices: np.ndarray, targets: np.ndarray, fee: float) -> dict:
     """Replay a target-weight path through the same fee model as the env."""
     if len(prices) != len(targets) + 1:
@@ -450,7 +614,7 @@ def ma_trend_targets(prices: np.ndarray, lookback: int = 200) -> np.ndarray:
     return (series > sma).astype(float).to_numpy()[:-1]
 
 
-def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
+def train_ppo(args, train: pd.DataFrame, feature_cols: list[str], seed: int):
     import torch
     from stable_baselines3.common.monitor import Monitor
 
@@ -470,6 +634,7 @@ def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
         decision_interval=args.decision_interval,
         feature_cols=feature_cols,
         execution_config=build_execution_config(args),
+        reward_config=build_reward_config(args),
     )
     env = Monitor(env)
     arch = [int(x) for x in args.net_arch.split(",") if x.strip()]
@@ -487,7 +652,7 @@ def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
         vf_coef=0.5,
         max_grad_norm=0.5,
         policy_kwargs={"net_arch": arch},
-        seed=args.seed,
+        seed=seed,
         device="cpu",
         verbose=1,
         tensorboard_log=None,
@@ -499,7 +664,14 @@ def train_ppo(args, train: pd.DataFrame, feature_cols: list[str]):
     return model, elapsed
 
 
-def evaluate_policy(model, test: pd.DataFrame, args, feature_cols: list[str]) -> tuple[pd.DataFrame, dict]:
+def evaluate_policy(
+    model,
+    test: pd.DataFrame,
+    args,
+    feature_cols: list[str],
+    execution_config: ExecutionConfig | None = None,
+    action_delay: int = 0,
+) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
     env = BTCPositionEnv(
         test,
         window=args.window,
@@ -511,20 +683,28 @@ def evaluate_policy(model, test: pd.DataFrame, args, feature_cols: list[str]) ->
         rebalance_threshold=args.rebalance_threshold,
         decision_interval=args.decision_interval,
         feature_cols=feature_cols,
-        execution_config=build_execution_config(args),
+        execution_config=execution_config or build_execution_config(args),
+        reward_config=build_reward_config(args),
     )
     obs, _ = env.reset()
     done = False
+    queued: deque[np.ndarray] = deque()
+    delay = max(int(action_delay), 0)
     while not done:
         action, _ = model.predict(obs, deterministic=True)
-        obs, _reward, terminated, truncated, _info = env.step(action)
+        queued.append(np.asarray(action, dtype=np.float32))
+        if delay > 0 and len(queued) <= delay:
+            executed = np.array([0.0], dtype=np.float32)
+        else:
+            executed = queued.popleft()
+        obs, _reward, terminated, truncated, _info = env.step(executed)
         done = terminated or truncated
     history = env.history()
     # First recorded return is the bar after the observation warm-up.
     first_bar = env.start_t + 1
     history["btc_close"] = env.close[first_bar : first_bar + len(history)]
     history["equity"] = env.equities
-    return history, {"avg_exposure": float(history["weight"].mean())}
+    return history, {"avg_exposure": float(history["weight"].mean())}, env.trade_log()
 
 
 def _summary_header(summary: dict) -> list[str]:
@@ -534,6 +714,7 @@ def _summary_header(summary: dict) -> list[str]:
         f"- data: {summary['data']['path']} ({summary['data']['first_date']} .. {summary['data']['last_date']})",
         f"- train: {summary['windows']['train']}",
         f"- test: {summary['windows']['test']} (out of sample)",
+        f"- seeds: {cfg.get('seeds', [cfg.get('seed')])} (this run: {cfg.get('seed')})",
         f"- bar size: {cfg['bar_minutes']} minutes ({cfg['bars_per_year']} bars/year, 24/7)",
         f"- fee: {cfg['fee']:.4%} per leg, long-only spot, no leverage",
         (
@@ -542,6 +723,10 @@ def _summary_header(summary: dict) -> list[str]:
             f"limit offset {cfg['execution']['limit_offset_bps']:g} bps, "
             f"stop {cfg['execution']['stop_loss_pct']:.2%}"
         ),
+        f"- execution delay: {cfg.get('execution_delay_bars', 0)} bar(s)",
+        f"- reward: {cfg['reward']['mode']} (scaling {cfg['reward']['scaling']:g}, "
+        f"dd penalty {cfg['reward']['drawdown_penalty']:g}, tail penalty {cfg['reward']['tail_penalty']:g}, "
+        f"tail window {cfg['reward']['tail_window']} bars)",
         f"- window: {cfg['window']} bars; episode length: {cfg['episode_length']} bars",
         f"- rebalance: every {cfg['decision_interval']} bar(s), no-trade band "
         f"{cfg['rebalance_threshold']:.2%}, action smoothing {cfg['action_smoothing']:g}",
@@ -587,21 +772,97 @@ def write_metrics(summary: dict, path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+
+
+
+
+def _trade_table(summary: dict) -> list[str]:
+    trades = summary.get("trades") or {}
+    if not trades.get("trades"):
+        return ["", "No completed trades."]
+    pf = trades.get("profit_factor")
+    pf_text = "n/a" if pf is None else f"{pf:.2f}"
+    return [
+        "",
+        "## Trades",
+        "",
+        "| trades | win rate | avg return | median | profit factor | avg bars | avg MAE | avg MFE | open |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| {n} | {win:.2%} | {avg:+.2%} | {med:+.2%} | {pf} | {bars:.1f} | {mae:.2%} | {mfe:.2%} | {open} |".format(
+            n=trades["trades"],
+            win=trades["win_rate"],
+            avg=trades["avg_return"],
+            med=trades["median_return"],
+            pf=pf_text,
+            bars=trades["avg_bars_held"],
+            mae=trades["avg_mae"],
+            mfe=trades["avg_mfe"],
+            open=trades["open_trades"],
+        ),
+        "",
+        "MAE/MFE use the holding bar's low/high against the average entry price.",
+    ]
+
+
+def _stress_table(summary: dict) -> list[str]:
+    stress = summary.get("stress") or {}
+    if not stress:
+        return []
+    lines = [
+        "",
+        "## Stress tests",
+        "",
+        "| scenario | total return | Sharpe | max drawdown |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, row in stress.items():
+        lines.append(
+            f"| {name} | {row['total_return']:+.2%} | {row['sharpe']:.2f} | {row['max_drawdown']:.2%} |"
+        )
+    return lines
+
+
+def _bootstrap_table(summary: dict) -> list[str]:
+    bootstrap = summary.get("bootstrap") or {}
+    first = next((row for row in bootstrap.values() if row), None)
+    if first is None:
+        return []
+    lines = [
+        "",
+        f"## Block bootstrap ({first['n_boot']} resamples, "
+        f"block {first['block_size']} bars, 95% interval)",
+        "",
+        "| strategy | total return | Sharpe | max drawdown |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, row in bootstrap.items():
+        if row is None:
+            continue
+        total = row["total_return"]
+        sharpe = row["sharpe"]
+        drawdown = row["max_drawdown"]
+        lines.append(
+            f"| {name} | {total['mean']:+.2%} [{total['low']:+.2%}, {total['high']:+.2%}] | "
+            f"{sharpe['mean']:.2f} [{sharpe['low']:.2f}, {sharpe['high']:.2f}] | "
+            f"{drawdown['mean']:.2%} [{drawdown['low']:.2%}, {drawdown['high']:.2%}] |"
+        )
+    return lines
+
+
 def write_report(summary: dict, path: Path) -> None:
     rl = summary["results"]["rl_ppo"]
     bh = summary["results"]["buy_and_hold"]
     ma = summary["results"]["ma_trend"]
     lines = [
-        f"# BTC-USDT spot RL backtest — {summary['run_id']}",
+        f"# BTC-USDT spot RL backtest — {summary['run_id']} (seed {summary['config']['seed']})",
         "",
     ]
     lines += _summary_header(summary)
-    lines += [
-        "",
-        "## Results",
-        "",
-    ]
+    lines += ["", "## Results", ""]
     lines += _metrics_table(summary)
+    lines += _trade_table(summary)
+    lines += _stress_table(summary)
+    lines += _bootstrap_table(summary)
     lines += [
         "",
         "## Conclusions",
@@ -627,16 +888,6 @@ def write_report(summary: dict, path: Path) -> None:
             rd=rl["max_drawdown"],
             md=ma["max_drawdown"],
         ),
-        "- The MA rule earns {mag:+.2%} before fees (PPO gross {rlg:+.2%}) but trades "
-        "{mato:.0f}x notional per year; its fee drag is {mac:.2%}/yr vs {rlc:.2%}/yr for PPO. "
-        "The net gap is therefore mainly a trading-frequency/fee effect, not a stronger "
-        "MA signal.".format(
-            mag=ma.get("gross_total_return", ma["total_return"]),
-            rlg=rl.get("gross_total_return", rl["total_return"]),
-            mato=ma.get("turnover_per_year", 0.0),
-            mac=ma.get("annual_cost_drag", 0.0),
-            rlc=rl.get("annual_cost_drag", 0.0),
-        ),
         "- Average turnover per bar {to:.2%}; annual fee drag {cost:.2%}. "
         "Treat the fee assumption as a first-order input.".format(
             to=rl.get("avg_turnover_per_bar", 0.0),
@@ -645,94 +896,42 @@ def write_report(summary: dict, path: Path) -> None:
         "",
         "## Caveats",
         "",
-        "- Single chronological split; no walk-forward or regime-robustness test.",
+        "- Single chronological split; the bootstrap describes sampling noise, not regime robustness.",
         "- Orders decided at bar close and filled on the next bar; no spread or market impact.",
-        "- PPO is sensitive to the random seed and hyperparameters; rerun with other --seed values.",
-        "- High turnover makes the result sensitive to fees and execution delays.",
+        "- Stress tests are re-evaluations of the same trained policy, not retraining.",
+        "- Multi-seed dispersion is reported at the parent run directory; one seed is not evidence.",
         "",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main() -> int:
-    args = parse_args()
-    data_path, periods_per_year_value, bars_per_day = resolve_timeframe(args)
-    set_seed(args.seed)
-
-    run_id = make_run_id(args)
-    out_dir = Path(args.out_dir) if args.out_dir is not None else ROOT / "results" / run_id
-    if not out_dir.is_absolute():
-        out_dir = ROOT / out_dir
-    out_dir = out_dir.resolve()
+def run_seed(
+    args: argparse.Namespace,
+    seed: int,
+    out_dir: Path,
+    raw: pd.DataFrame,
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    scaler: FeatureScaler,
+    data_path: Path,
+    periods_per_year_value: int,
+    feature_cols: list[str],
+) -> dict:
+    """Train, evaluate, stress-test and write one seed's run directory."""
+    set_seed(seed)
     for sub in ("model", "data", "figures", "logs"):
         (out_dir / sub).mkdir(parents=True, exist_ok=True)
+    print(f"\n[seed {seed}] out_dir={out_dir}")
 
-    log_path = out_dir / "logs" / "run.log"
-    log_file = log_path.open("w", encoding="utf-8")
-    sys.stdout = _Tee(sys.__stdout__, log_file)
-    sys.stderr = _Tee(sys.__stderr__, log_file)
-    print(f"[run] {run_id}")
-    print(f"[run] out_dir={out_dir}")
-
-    raw = load_prices(data_path, args.fetch, args.bar_minutes)
-    test_end = args.test_end or None
-    validate_windows(args.train_start, args.train_end, args.test_start, test_end)
-    last_bar = raw["date"].iloc[-1]
-    if test_end is not None and pd.Timestamp(test_end) > last_bar + pd.Timedelta(minutes=args.bar_minutes):
-        print(f"[warn] test_end {test_end} is after the last bar {last_bar}; the test window stops there")
-
-    available_feature_cols = feature_columns(args.bar_minutes)
-    feature_cols = list(
-        COMPACT_DAILY_FEATURES
-        if args.bar_minutes >= MINUTES_PER_DAY
-        else COMPACT_INTRADAY_FEATURES
-    )
-    if args.features:
-        requested = [name.strip() for name in args.features.split(",") if name.strip()]
-        unknown = [name for name in requested if name not in available_feature_cols]
-        if unknown:
-            raise SystemExit(
-                f"unknown feature(s) {unknown}; valid columns for {args.bar_minutes}m: "
-                f"{available_feature_cols}"
-            )
-        if not requested:
-            raise SystemExit("--features was given but selected no columns")
-        feature_cols = requested
-    try:
-        featured = build_features(
-            raw,
-            bar_minutes=args.bar_minutes,
-            columns=feature_cols,
-            start=args.train_start,
-            end=test_end,
-        )
-    except ValueError as exc:
-        raise SystemExit(f"cannot build features: {exc}") from None
-    print(f"[data] {data_path.name}: {len(raw)} bars @ {args.bar_minutes}m, features on "
-          f"{len(featured)} bars ({featured['date'].iloc[0]} .. {featured['date'].iloc[-1]})")
-
-    train_raw = select_window(featured, args.train_start, args.train_end)
-    test_raw = select_window(featured, args.test_start, test_end)
-    if len(train_raw) < 300:
-        raise SystemExit(f"train window too short: {len(train_raw)} feature rows")
-    if len(test_raw) < 30:
-        raise SystemExit(f"test window too short: {len(test_raw)} feature rows")
-
-    scaler = FeatureScaler.fit(train_raw, columns=feature_cols)
-    train = scaler.transform(train_raw)
-    test = scaler.transform(test_raw)
-    print(f"[data] train={train['date'].iloc[0]}..{train['date'].iloc[-1]} "
-          f"({len(train)} bars), test={test['date'].iloc[0]}..{test['date'].iloc[-1]} "
-          f"({len(test)} bars)")
-
-    model, train_seconds = train_ppo(args, train, feature_cols)
-    model_dir = out_dir / "model"
-    model_path = model_dir / "ppo_btcusdt.zip"
+    model, train_seconds = train_ppo(args, train, feature_cols, seed)
+    model_path = out_dir / "model" / "ppo_btcusdt.zip"
     model.save(model_path)
-    scaler_path = model_dir / "feature_scaler.json"
+    scaler_path = out_dir / "model" / "feature_scaler.json"
     scaler_path.write_text(json.dumps(scaler.to_dict(), indent=2), encoding="utf-8")
 
-    history, eval_info = evaluate_policy(model, test, args, feature_cols)
+    history, eval_info, trades = evaluate_policy(
+        model, test, args, feature_cols, action_delay=args.execution_delay_bars
+    )
     rl_returns = history["bar_return"].astype(float)
     years = max(len(history) / periods_per_year_value, 1e-9)
     rl_metrics = metrics_from_returns(rl_returns, periods_per_year=periods_per_year_value)
@@ -742,6 +941,10 @@ def main() -> int:
     rl_metrics["gross_total_return"] = float(np.prod(1.0 + history["gross_return"].to_numpy()) - 1.0)
     rl_metrics["annual_cost_drag"] = float(history["transaction_cost"].mean() * periods_per_year_value)
     rl_metrics["total_cost"] = float(history["transaction_cost"].sum())
+
+    trade_summary = trade_metrics(trades)
+    for key, value in trade_summary.items():
+        rl_metrics[f"trade_{key}"] = value
 
     # The env's first observation needs window bars, so its first tradable bar
     # is test[window-1].  Align every benchmark to that same start.
@@ -755,7 +958,7 @@ def main() -> int:
 
     # Warm the moving average on pre-test history so the MA rule is not stuck
     # in cash for its first lookback bars.
-    context = raw if test_end is None else raw.loc[raw["date"] < pd.Timestamp(test_end)]
+    context = raw if args.test_end is None or args.test_end == "" else raw.loc[raw["date"] < pd.Timestamp(args.test_end)]
     context_prices = context["close"].to_numpy(dtype=float)
     ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)[-(len(test) - 1) :]
     ma_targets = ma_all[eval_start:]
@@ -780,6 +983,43 @@ def main() -> int:
         "cash": cash_metrics,
     }
 
+    stress: dict = {}
+    if args.stress:
+        base = build_execution_config(args)
+        scenarios = {
+            "fee_5bps": (replace(base, maker_fee=0.0005, taker_fee=0.0005), args.execution_delay_bars),
+            "fee_20bps": (replace(base, maker_fee=0.002, taker_fee=0.002), args.execution_delay_bars),
+            "delay_1bar": (base, args.execution_delay_bars + 1),
+            "slippage_5bps": (
+                replace(base, slippage_bps=base.slippage_bps + 5.0),
+                args.execution_delay_bars,
+            ),
+        }
+        for name, (cfg, delay) in scenarios.items():
+            stress_history, stress_info, _ = evaluate_policy(
+                model, test, args, feature_cols, execution_config=cfg, action_delay=delay
+            )
+            stress_metrics = metrics_from_returns(
+                stress_history["bar_return"].astype(float),
+                periods_per_year=periods_per_year_value,
+            )
+            stress_metrics["avg_exposure"] = stress_info["avg_exposure"]
+            stress[name] = stress_metrics
+
+    bootstrap = {}
+    if args.bootstrap > 0:
+        bootstrap = {
+            "rl_ppo": block_bootstrap(
+                rl_returns, periods_per_year_value, args.bootstrap, args.bootstrap_block, seed + 1000
+            ),
+            "buy_and_hold": block_bootstrap(
+                pd.Series(bh_returns), periods_per_year_value, args.bootstrap, args.bootstrap_block, seed + 2000
+            ),
+            "ma_trend": block_bootstrap(
+                pd.Series(ma_sim["returns"]), periods_per_year_value, args.bootstrap, args.bootstrap_block, seed + 3000
+            ),
+        }
+
     curves = pd.DataFrame(
         {
             "rl_ppo": (1.0 + rl_returns.to_numpy()).cumprod(),
@@ -790,14 +1030,15 @@ def main() -> int:
         index=pd.to_datetime(history["date"]),
     )
     curves.index.name = "date"
-    data_dir = out_dir / "data"
-    curves_path = data_dir / "equity_curves.csv"
+    curves_path = out_dir / "data" / "equity_curves.csv"
     curves.to_csv(curves_path)
 
     bars = history.copy()
     bars["date"] = pd.to_datetime(bars["date"])
-    bars_path = data_dir / "test_bars.csv"
+    bars_path = out_dir / "data" / "test_bars.csv"
     bars.to_csv(bars_path, index=False)
+    trades_path = out_dir / "data" / "trades.csv"
+    trades.to_csv(trades_path, index=False)
 
     import matplotlib
 
@@ -809,7 +1050,7 @@ def main() -> int:
         axes[0].plot(curves.index, curves[col], label=col, linewidth=1.5)
     axes[0].set_ylabel("growth of 1.0")
     axes[0].set_title(
-        f"BTC-USDT spot out-of-sample equity @ {args.bar_minutes}m ({args.fee:.2%} per leg)"
+        f"BTC-USDT spot out-of-sample equity @ {args.bar_minutes}m (seed {seed}, {args.fee:.2%} per leg)"
     )
     axes[0].legend()
     axes[0].grid(alpha=0.3)
@@ -820,19 +1061,20 @@ def main() -> int:
     axes[1].set_ylim(-0.05, 1.05)
     axes[1].grid(alpha=0.3)
     fig.tight_layout()
-    figures_dir = out_dir / "figures"
-    plot_path = figures_dir / "equity_curves.png"
+    plot_path = out_dir / "figures" / "equity_curves.png"
     fig.savefig(plot_path, dpi=130)
     plt.close(fig)
 
     exec_cfg = build_execution_config(args)
+    reward_cfg = build_reward_config(args)
     summary = {
-        "run_id": run_id,
+        "run_id": f"{out_dir.name}",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "config": {
             "algo": "PPO",
             "timesteps": args.timesteps,
-            "seed": args.seed,
+            "seed": seed,
+            "seeds": [seed],
             "bar_minutes": args.bar_minutes,
             "bars_per_year": periods_per_year_value,
             "window": args.window,
@@ -843,6 +1085,7 @@ def main() -> int:
             "decision_interval": args.decision_interval,
             "gamma": args.gamma,
             "fee": args.fee,
+            "execution_delay_bars": args.execution_delay_bars,
             "execution": {
                 "maker_fee": exec_cfg.maker_fee,
                 "taker_fee": exec_cfg.taker_fee,
@@ -854,12 +1097,23 @@ def main() -> int:
                 "fill_buffer_bps": exec_cfg.fill_buffer_bps,
                 "order_refresh_threshold": exec_cfg.order_refresh_threshold,
             },
+            "reward": {
+                "mode": "r1" if reward_cfg.is_shaped else "r0",
+                "scaling": reward_cfg.scaling,
+                "drawdown_penalty": reward_cfg.drawdown_penalty,
+                "tail_penalty": reward_cfg.tail_penalty,
+                "tail_quantile": reward_cfg.tail_quantile,
+                "tail_window": reward_cfg.tail_window,
+                "net_clip": reward_cfg.net_clip,
+            },
             "initial_cash": args.initial_cash,
             "learning_rate": args.learning_rate,
             "ent_coef": args.ent_coef,
             "net_arch": args.net_arch,
             "train_seconds": round(train_seconds, 1),
             "features": feature_cols,
+            "bootstrap": {"n_boot": args.bootstrap, "block_size": args.bootstrap_block},
+            "stress": bool(args.stress),
         },
         "data": {
             "path": path_label(data_path),
@@ -872,21 +1126,23 @@ def main() -> int:
             "test": f"{test['date'].iloc[0]} .. {test['date'].iloc[-1]} ({len(test)} bars)",
         },
         "results": results,
+        "trades": trade_summary,
+        "stress": stress,
+        "bootstrap": bootstrap,
         "artifacts": {
             "run_dir": path_label(out_dir),
             "model": path_label(model_path),
             "scaler": path_label(scaler_path),
             "bars": path_label(bars_path),
+            "trades": path_label(trades_path),
             "curves": path_label(curves_path),
             "plot": path_label(plot_path),
             "metrics": path_label(out_dir / "metrics.md"),
             "report": path_label(out_dir / "report.md"),
             "summary": path_label(out_dir / "summary.json"),
-            "log": path_label(log_path),
         },
     }
-    summary_path = out_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     write_metrics(summary, out_dir / "metrics.md")
     write_report(summary, out_dir / "report.md")
 
@@ -897,13 +1153,287 @@ def main() -> int:
             f"sharpe={row['sharpe']:>5.2f}  maxdd={row['max_drawdown']:>7.2%}  "
             f"calmar={row['calmar']:>5.2f}"
         )
-    print(f"\n[saved] {out_dir}")
-    print(f"[log]   {log_path}")
+    print(f"[saved] {out_dir}")
+    return summary
 
-    sys.stdout = sys.__stdout__
-    sys.stderr = sys.__stderr__
-    log_file.close()
-    return 0
+
+def _aggregate_metric_rows(runs: list[dict], section: str, names: list[str]) -> dict:
+    out: dict = {}
+    for name in names:
+        rows = [run[section].get(name) for run in runs if run[section].get(name)]
+        if not rows:
+            continue
+        keys = {
+            key
+            for row in rows
+            for key, value in row.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        stats = {}
+        for key in sorted(keys):
+            values = np.asarray([float(row[key]) for row in rows if isinstance(row.get(key), (int, float))])
+            if len(values) == 0:
+                continue
+            stats[key] = {
+                "mean": float(values.mean()),
+                "std": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
+                "min": float(values.min()),
+                "max": float(values.max()),
+            }
+        out[name] = stats
+    return out
+
+
+def _aggregate_table(summary: dict) -> list[str]:
+    results = summary["aggregate"]["results"]
+    lines = [
+        "| strategy | total return | Sharpe | max DD | Calmar |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for name, row in results.items():
+        total = row.get("total_return", {"mean": 0.0, "std": 0.0})
+        sharpe = row.get("sharpe", {"mean": 0.0, "std": 0.0})
+        dd = row.get("max_drawdown", {"mean": 0.0, "std": 0.0})
+        calmar = row.get("calmar", {"mean": 0.0, "std": 0.0})
+        lines.append(
+            f"| {name} | {total['mean']:+.2%} ± {total['std']:.2%} | "
+            f"{sharpe['mean']:.2f} ± {sharpe['std']:.2f} | "
+            f"{dd['mean']:.2%} ± {dd['std']:.2%} | {calmar['mean']:.2f} |"
+        )
+    return lines
+
+
+def _per_seed_table(summary: dict) -> list[str]:
+    lines = [
+        "",
+        "## Per-seed results",
+        "",
+        "| seed | total return | Sharpe | max DD | trades |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for run in summary["runs"]:
+        row = run["results"]["rl_ppo"]
+        lines.append(
+            f"| {run['seed']} | {row['total_return']:+.2%} | {row['sharpe']:.2f} | "
+            f"{row['max_drawdown']:.2%} | {run.get('trades', {}).get('trades', 0)} |"
+        )
+    return lines
+
+
+def _aggregate_stress_table(summary: dict) -> list[str]:
+    stress = summary["aggregate"].get("stress", {})
+    if not stress:
+        return []
+    lines = [
+        "",
+        "## Stress tests (mean across seeds)",
+        "",
+        "| scenario | total return | Sharpe | max drawdown |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for name, row in stress.items():
+        total = row.get("total_return", {"mean": 0.0})
+        sharpe = row.get("sharpe", {"mean": 0.0})
+        dd = row.get("max_drawdown", {"mean": 0.0})
+        lines.append(f"| {name} | {total['mean']:+.2%} | {sharpe['mean']:.2f} | {dd['mean']:.2%} |")
+    return lines
+
+
+def write_aggregate_report(summary: dict, path: Path) -> None:
+    cfg = summary["config"]
+    lines = [
+        f"# BTC-USDT spot RL backtest — {summary['run_id']}",
+        "",
+        f"- generated: {summary['generated_at']}",
+        f"- data: {summary['data']['path']} ({summary['data']['first_date']} .. {summary['data']['last_date']})",
+        f"- train: {summary['windows']['train']}",
+        f"- test: {summary['windows']['test']} (out of sample)",
+        f"- seeds: {', '.join(str(s) for s in cfg['seeds'])} ({cfg['n_seeds']} runs)",
+        f"- reward: {cfg['reward']['mode']} (dd penalty {cfg['reward']['drawdown_penalty']:g}, "
+        f"tail penalty {cfg['reward']['tail_penalty']:g})",
+        f"- execution: entry {cfg['execution']['entry_order_type']}, "
+        f"maker {cfg['execution']['maker_fee']:.4%}, taker {cfg['execution']['taker_fee']:.4%}, "
+        f"delay {cfg['execution_delay_bars']} bar(s)",
+        "",
+        "## Aggregate results",
+        "",
+    ]
+    lines += _aggregate_table(summary)
+    lines += _per_seed_table(summary)
+    lines += _aggregate_stress_table(summary)
+    lines += [
+        "",
+        "## How to read this",
+        "",
+        "- Mean ± standard deviation over independently trained seeds.",
+        "- A single seed can look good or bad by chance; judge the mean and dispersion together.",
+        "- Stress rows reuse the trained policies; they isolate execution/fee risk, not retraining.",
+        "",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_aggregate_metrics(summary: dict, path: Path) -> None:
+    lines = ["# BTC-USDT spot RL backtest — aggregate metrics", ""]
+    lines += [
+        f"- seeds: {', '.join(str(s) for s in summary['config']['seeds'])}",
+        f"- data: {summary['data']['path']}",
+        f"- train: {summary['windows']['train']}",
+        f"- test: {summary['windows']['test']}",
+        "",
+    ]
+    lines += _aggregate_table(summary)
+    lines += _aggregate_stress_table(summary)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    args = parse_args()
+    args.seeds = parse_seeds(args.seeds)
+    data_path, periods_per_year_value, _bars_per_day = resolve_timeframe(args)
+
+    run_id = make_run_id(args)
+    out_dir = Path(args.out_dir) if args.out_dir is not None else ROOT / "results" / run_id
+    if not out_dir.is_absolute():
+        out_dir = ROOT / out_dir
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    log_path = out_dir / "logs" / "run.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = log_path.open("w", encoding="utf-8")
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    sys.stdout = _Tee(original_stdout, log_file)
+    sys.stderr = _Tee(original_stderr, log_file)
+    try:
+        print(f"[run] {run_id}")
+        print(f"[run] out_dir={out_dir}")
+        print(f"[run] seeds={args.seeds}")
+
+        raw = load_prices(data_path, args.fetch, args.bar_minutes)
+        test_end = args.test_end or None
+        validate_windows(args.train_start, args.train_end, args.test_start, test_end)
+        last_bar = raw["date"].iloc[-1]
+        if test_end is not None and pd.Timestamp(test_end) > last_bar + pd.Timedelta(minutes=args.bar_minutes):
+            print(f"[warn] test_end {test_end} is after the last bar {last_bar}; the test window stops there")
+
+        available_feature_cols = feature_columns(args.bar_minutes)
+        feature_cols = list(
+            COMPACT_DAILY_FEATURES
+            if args.bar_minutes >= MINUTES_PER_DAY
+            else COMPACT_INTRADAY_FEATURES
+        )
+        if args.features:
+            requested = [name.strip() for name in args.features.split(",") if name.strip()]
+            unknown = [name for name in requested if name not in available_feature_cols]
+            if unknown:
+                raise SystemExit(
+                    f"unknown feature(s) {unknown}; valid columns for {args.bar_minutes}m: "
+                    f"{available_feature_cols}"
+                )
+            if not requested:
+                raise SystemExit("--features was given but selected no columns")
+            feature_cols = requested
+        try:
+            featured = build_features(
+                raw,
+                bar_minutes=args.bar_minutes,
+                columns=feature_cols,
+                start=args.train_start,
+                end=test_end,
+            )
+        except ValueError as exc:
+            raise SystemExit(f"cannot build features: {exc}") from None
+        print(f"[data] {data_path.name}: {len(raw)} bars @ {args.bar_minutes}m, features on "
+              f"{len(featured)} bars ({featured['date'].iloc[0]} .. {featured['date'].iloc[-1]})")
+
+        train_raw = select_window(featured, args.train_start, args.train_end)
+        test_raw = select_window(featured, args.test_start, test_end)
+        if len(train_raw) < 300:
+            raise SystemExit(f"train window too short: {len(train_raw)} feature rows")
+        if len(test_raw) < 30:
+            raise SystemExit(f"test window too short: {len(test_raw)} feature rows")
+
+        scaler = FeatureScaler.fit(train_raw, columns=feature_cols)
+        train = scaler.transform(train_raw)
+        test = scaler.transform(test_raw)
+        print(f"[data] train={train['date'].iloc[0]}..{train['date'].iloc[-1]} "
+              f"({len(train)} bars), test={test['date'].iloc[0]}..{test['date'].iloc[-1]} "
+              f"({len(test)} bars)")
+
+        runs = []
+        for seed in args.seeds:
+            seed_dir = out_dir / f"seed_{seed}"
+            summary = run_seed(
+                args,
+                seed,
+                seed_dir,
+                raw,
+                train,
+                test,
+                scaler,
+                data_path,
+                periods_per_year_value,
+                feature_cols,
+            )
+            runs.append(
+                {
+                    "seed": seed,
+                    "run_id": summary["run_id"],
+                    "run_dir": path_label(seed_dir),
+                    "results": summary["results"],
+                    "trades": summary["trades"],
+                    "stress": summary["stress"],
+                    "bootstrap": summary["bootstrap"],
+                }
+            )
+
+
+        # Re-read the first seed's config so the parent summary carries the exact
+        # training/execution assumptions without duplicating them per seed.
+        first_config = json.loads((out_dir / f"seed_{args.seeds[0]}" / "summary.json").read_text(encoding="utf-8"))["config"]
+        parent_config = dict(first_config)
+        parent_config["seed"] = None
+        parent_config["seeds"] = list(args.seeds)
+        parent_config["n_seeds"] = len(args.seeds)
+
+        aggregate = {
+            "results": _aggregate_metric_rows(runs, "results", ["rl_ppo", "buy_and_hold", "ma_trend", "cash"]),
+            "stress": _aggregate_metric_rows(runs, "stress", list((runs[0].get("stress") or {}).keys())),
+        }
+        summary = {
+            "run_id": run_id,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "config": parent_config,
+            "data": json.loads((out_dir / f"seed_{args.seeds[0]}" / "summary.json").read_text(encoding="utf-8"))["data"],
+            "windows": json.loads((out_dir / f"seed_{args.seeds[0]}" / "summary.json").read_text(encoding="utf-8"))["windows"],
+            "runs": runs,
+            "aggregate": aggregate,
+            "artifacts": {
+                "run_dir": path_label(out_dir),
+                "summary": path_label(out_dir / "summary.json"),
+                "metrics": path_label(out_dir / "metrics.md"),
+                "report": path_label(out_dir / "report.md"),
+                "log": path_label(log_path),
+            },
+        }
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        write_aggregate_metrics(summary, out_dir / "metrics.md")
+        write_aggregate_report(summary, out_dir / "report.md")
+
+        print("\n[aggregate] mean ± std across seeds")
+        for name, row in aggregate["results"].items():
+            print(
+                f"  {name:14s} total={row['total_return']['mean']:>8.2%} ± {row['total_return']['std']:.2%}  "
+                f"sharpe={row['sharpe']['mean']:>5.2f}  maxdd={row['max_drawdown']['mean']:>7.2%}"
+            )
+        print(f"\n[saved] {out_dir}")
+        print(f"[report] {out_dir / 'report.md'}")
+        return 0
+    finally:
+        sys.stdout = original_stdout
+        sys.stderr = original_stderr
+        log_file.close()
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 - 解释器：`D:/miniconda/envs/finrl/python.exe`（Python 3.11），CPU 训练，依赖见 `requirements.txt`。
 - 抓数据：`python scripts/fetch_btc_usdt.py`
 - 回测：`python scripts/rl_btc_backtest.py`
-- 测试必须用 `python -m pytest tests/test_btc_env.py tests/test_btc_intraday.py tests/test_execution.py -q`（pytest 不在 PATH）。
+- 测试必须用 `python -m pytest tests -q`（pytest 不在 PATH）。
 
 ## 必须遵守
 
@@ -21,13 +21,13 @@
 
 - 每次运行写独立的 `results/<run_id>/`，不得覆盖或改写历史 run 目录（`--out-dir` 同名会覆盖）。
 - 实验结论只写进该 run 的 `report.md`，不写进本文件或其他文档。
-- `summary.json` 是机器可读入口（`config`、`metrics`、`run_id`、`artifacts`），不要改其结构。
+- `summary.json` 是机器可读入口：多 seed 父目录为 `config / runs / aggregate / artifacts`，单 seed 明细在 `seed_<n>/summary.json`（`config / results / trades / stress / bootstrap / artifacts`）；不要把两者混用。
 
 ## 代码位置
 
 `scripts/fetch_btc_usdt.py`（抓取校验）、`src/strategies/btc_env.py`（特征、FeatureScaler、`BTCPositionEnv`）、
 `src/strategies/execution.py`（订单、撮合、费用）、`scripts/rl_btc_backtest.py`（训练、基准、指标、报告）、
-`tests/test_btc_env.py`、`tests/test_btc_intraday.py` 与 `tests/test_execution.py`。
+`tests/test_btc_env.py`、`tests/test_btc_intraday.py`、`tests/test_execution.py` 与 `tests/test_reward.py`。
 
 ## 故障处理
 

@@ -1,6 +1,6 @@
 # BTC-USDT 量价抄底策略：现状诊断与优化路线（讨论稿）
 
-- 文档状态：讨论稿 v0.2，2026-12-14
+- 文档状态：讨论稿 v0.3，2026-12-14
 - 适用范围：BTC-USDT 现货、量价数据驱动的中低频策略
 - 说明：本文是策略规划与讨论稿，不记录单次实验结果。实验结论仍写入对应 `results/<run_id>/report.md`（遵循 `AGENTS.md`）。
 - 相关材料：`results/feature_ablation_2026-12-11/`、`results/wf15m_*_seed42/`、`scripts/rl_btc_backtest.py`、`src/strategies/btc_env.py`
@@ -165,7 +165,7 @@
 #### 4.1.4 验收标准
 
 - [x] 满仓到空仓可在 N 根 bar 内完成：清仓是下一根开盘市价，N=1；限价入场仍受 TTL / 未成交限制。
-- [ ] 每次交易有事件日志：入场原因、确认条件、退出原因、MAE / MFE。当前只有成交与持仓状态列，原因标签和 MAE/MFE 尚未实现。
+- [x] 每次交易有事件日志：`seed_<n>/data/trades.csv` 每笔连续多头一行，含入场/出场时间与均价、qty、pnl、return、fees、bars_held、MAE、MFE、n_fills、exit_reason；未平仓在 episode 结束按最后 close 标记为 `open / episode_end`。
 - [x] 费用可按 maker / taker 分别设置。
 - [x] 回测成交价不再一律用收盘价：按 t+1 OHLC 撮合。
 - [x] 纯市价、零滑点时的权益路径可按下一根开盘价显式对账：`tests/test_execution.py` 断言数量、费用与权益。
@@ -186,6 +186,14 @@
 - 分 regime（趋势 / 盘整 / 高波动）统计；
 - walk-forward、多 seed、block bootstrap；
 - 与简单规则基线对比（放量下跌 + 缩量二次测试 + 突破小高点）。
+
+已实现（2026-12-14，见 4.1.3 与 `scripts/rl_btc_backtest.py`）：
+
+- 按笔统计：胜率、平均/中位收益、盈亏比、期望、平均持仓 bar、平均 MAE/MFE、最优/最差交易；
+- 多 seed：`--seeds 1,2,3` 每个 seed 独立训练到 `results/<run_id>/seed_<n>/`，父目录写均值 ± 标准差、逐 seed 表与聚合 `summary.json`；父 `summary.json` 为 `config / runs / aggregate`，单 seed 的 `results` 在 `seed_<n>/summary.json`，不与旧扁平结构兼容；
+- block bootstrap：`--bootstrap 200 --bootstrap-block 0`（默认块长 n^(1/3)），给 total return / Sharpe / max drawdown 的 95% 区间；
+- 费率与延迟敏感性：`--no-stress` 可关闭；默认重放 5bps/20bps 费率、+1 bar 延迟、+5bps 滑点四个场景；
+- 奖励：`RewardConfig` 默认 R0；`--reward-drawdown-penalty` 与 `--reward-tail-penalty` 启用 R1 回撤/尾部惩罚，`summary.config.reward` 记录实际系数。
 
 ### 4.3 P1 特征：把“两股力量”变成可计算量
 
@@ -261,12 +269,20 @@
 - `--episode-length`：训练 episode bar 数（默认 2880）；
 - `--gamma`：折扣因子（默认 0.998）；
 - `--net-arch`：隐藏层（默认 128,128）；
-- `--features`：特征子集（默认 compact）。
+- `--features`：特征子集（默认 compact）；
+- `--seeds`：逗号分隔的随机种子（默认 42），每个 seed 独立训练并聚合；
+- `--bootstrap` / `--bootstrap-block`：block bootstrap 次数与块长（默认 200 / 0=自动）；
+- `--no-stress`：关闭费率 / 延迟 / 滑点敏感性重放；
+- `--execution-delay-bars`：评估时动作延迟 bar 数（默认 0，仅评估，不参与训练）；
+- `--reward-drawdown-penalty` / `--reward-tail-penalty`：R1 的 λ_dd / λ_tail（默认 0，即 R0）；
+- `--reward-tail-quantile` / `--reward-tail-window` / `--reward-net-clip`：R1 尾部分位、窗口与净收益裁剪。
 
 ### 7.2 文件索引
 
-- `scripts/rl_btc_backtest.py`：训练、评估、报告；
-- `src/strategies/btc_env.py`：特征、缩放、环境；
+- `scripts/rl_btc_backtest.py`：训练、评估、多 seed 聚合、stress/bootstrap、报告；
+- `src/strategies/btc_env.py`：特征、缩放、环境、按笔交易日志；
+- `src/strategies/reward.py`：R0/R1 奖励配置；
+- `src/strategies/execution.py`：订单、撮合、maker/taker 费用；
 - `src/strategies/ppo_model.py`：PPO 确定性推理；
 - `scripts/fetch_btc_usdt.py`：数据抓取（当前丢弃 taker 字段）；
 - `results/feature_ablation_2026-12-11/`：特征消融 / 置换证据；
@@ -286,3 +302,4 @@
 |---|---|---|
 | v0.1 | 2026-12-14 | 初稿：现状诊断、P0/P1/P2 路线、待确认问题 |
 | v0.2 | 2026-12-14 | CLI 默认改为组合 A（decision 1 / smoothing 1.0 / threshold 0），文档同步 |
+| v0.3 | 2026-12-14 | 落地 trade_log/按笔指标、多 seed、block bootstrap、stress、R0/R1 RewardConfig |

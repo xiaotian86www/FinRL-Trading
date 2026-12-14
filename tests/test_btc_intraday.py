@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src" / "strategies"))
 
 from btc_env import (  # noqa: E402
+    DAILY_FEATURE_COLUMNS,
     INTRADAY_FEATURE_COLUMNS,
     BTCPositionEnv,
     FeatureScaler,
@@ -20,6 +21,8 @@ from btc_env import (  # noqa: E402
     periods_per_year,
 )
 from scripts.rl_btc_backtest import (  # noqa: E402
+    COMPACT_DAILY_FEATURES,
+    COMPACT_INTRADAY_FEATURES,
     metrics_from_returns,
     resolve_timeframe,
     select_window,
@@ -57,6 +60,20 @@ def test_periods_per_year_and_feature_sets():
             pass
         else:
             raise AssertionError(f"expected ValueError for bar_minutes={bad}")
+
+
+def test_default_feature_selection_is_a_compact_subset():
+    intraday = COMPACT_INTRADAY_FEATURES
+    assert len(intraday) == 11
+    # A subset of the full set, in the same order.
+    assert intraday == [name for name in INTRADAY_FEATURE_COLUMNS if name in set(intraday)]
+    assert not {"tod_sin", "tod_cos", "dow_sin", "dow_cos", "vol_z"} & set(intraday)
+    assert {"rsi14", "dd1d", "vol1d"} <= set(intraday)
+
+    daily = COMPACT_DAILY_FEATURES
+    assert len(daily) == 10
+    assert daily == [name for name in DAILY_FEATURE_COLUMNS if name in set(daily)]
+    assert "dow_sin" not in daily and "dow_cos" not in daily and "vol_z" not in daily
 
 
 def test_intraday_features_are_causal():
@@ -317,6 +334,72 @@ def test_info_date_and_history_keep_the_bar_timestamp():
     history = env.history()
     assert "bar_return" in history.columns
     assert "daily_return" not in history.columns
+
+
+def test_build_features_accepts_a_column_subset():
+    frame = make_15m_frame()
+    full = build_features(frame, bar_minutes=15)
+    subset = ["ret1", "vol_z", "tod_cos"]
+    part = build_features(frame, bar_minutes=15, columns=subset)
+
+    # Requested order is preserved, unselected features are gone, raw columns stay.
+    assert list(part.columns[-len(subset) :]) == subset
+    assert "trend5d" not in part.columns
+    assert "close" in part.columns and "date" in part.columns
+    assert not part[subset].isna().any().any()
+    # A shorter warm-up means the subset can start earlier than the full build.
+    assert len(part) > len(full)
+    overlap = part[part["date"] >= full["date"].iloc[0]]
+    assert np.allclose(overlap[subset].to_numpy(), full[subset].to_numpy())
+    # Calendar-only columns need no warm-up at all.
+    cal = build_features(
+        frame, bar_minutes=15, columns=["tod_sin", "tod_cos", "dow_sin", "dow_cos"]
+    )
+    assert len(cal) == len(frame)
+
+    # A comma separated string is accepted for CLI-style callers.
+    also = build_features(frame, bar_minutes=15, columns="ret1, rsi14")
+    assert list(also.columns[-2:]) == ["ret1", "rsi14"]
+
+    # The env is happy with the reduced frame, no other change needed.
+    scaler = FeatureScaler.fit(part.iloc[:2000], columns=subset)
+    env = BTCPositionEnv(scaler.transform(part), window=32, fee=0.001, feature_cols=subset)
+    obs, _ = env.reset(seed=0)
+    assert obs.shape == (32 * len(subset) + 1,)
+
+    for bad in ("", "ret1,nope", ["ret1", "ret1"]):
+        try:
+            build_features(frame, bar_minutes=15, columns=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for columns={bad!r}")
+
+
+def test_build_features_window_consumes_the_warmup_internally():
+    frame = make_15m_frame()
+    full = build_features(frame, bar_minutes=15)
+    start = full["date"].iloc[200]
+    end = full["date"].iloc[400]
+    part = build_features(frame, bar_minutes=15, start=start, end=end)
+
+    assert part["date"].iloc[0] == start
+    assert part["date"].iloc[-1] == full["date"].iloc[399]
+    assert len(part) == 200
+    assert (part["date"] < end).all()
+    assert np.allclose(
+        part[INTRADAY_FEATURE_COLUMNS].to_numpy(),
+        full[INTRADAY_FEATURE_COLUMNS].to_numpy()[200:400],
+    )
+
+    # Too little history before start is an error, not a silently shorter window.
+    late = frame.loc[frame["date"] >= start]
+    try:
+        build_features(late, bar_minutes=15, start=start)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError when the frame cannot warm up")
 
 
 if __name__ == "__main__":

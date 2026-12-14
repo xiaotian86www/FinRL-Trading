@@ -57,6 +57,35 @@ DEFAULT_DATA_BY_BAR = {
     for minutes, label in INTERVAL_LABELS.items()
 }
 
+# Observation fed to the policy when --features is not given.  The compact set
+# leaves out the calendar columns and the volume z-score; both stay available
+# through --features.
+COMPACT_DAILY_FEATURES = [
+    "ret1",
+    "ret5",
+    "ret20",
+    "vol20",
+    "rsi14",
+    "macd_hist",
+    "bb_pctb",
+    "atr14",
+    "trend50",
+    "dd30",
+]
+COMPACT_INTRADAY_FEATURES = [
+    "ret1",
+    "ret1h",
+    "ret4h",
+    "ret1d",
+    "vol1d",
+    "rsi14",
+    "macd_hist",
+    "bb_pctb",
+    "atr14",
+    "trend5d",
+    "dd1d",
+]
+
 
 class _Tee:
     """Mirror stdout/stderr into the run log so each run is self-contained."""
@@ -128,6 +157,13 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--timesteps", type=int, default=100_000)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--features",
+        default=None,
+        help="comma-separated feature columns to feed the policy; defaults to the "
+        "compact default set (calendar columns and the volume z-score are available "
+        "but not selected by default)",
+    )
     p.add_argument(
         "--window",
         type=int,
@@ -585,8 +621,33 @@ def main() -> int:
     if test_end is not None and pd.Timestamp(test_end) > last_bar + pd.Timedelta(minutes=args.bar_minutes):
         print(f"[warn] test_end {test_end} is after the last bar {last_bar}; the test window stops there")
 
-    featured = build_features(raw, bar_minutes=args.bar_minutes)
-    feature_cols = feature_columns(args.bar_minutes)
+    available_feature_cols = feature_columns(args.bar_minutes)
+    feature_cols = list(
+        COMPACT_DAILY_FEATURES
+        if args.bar_minutes >= MINUTES_PER_DAY
+        else COMPACT_INTRADAY_FEATURES
+    )
+    if args.features:
+        requested = [name.strip() for name in args.features.split(",") if name.strip()]
+        unknown = [name for name in requested if name not in available_feature_cols]
+        if unknown:
+            raise SystemExit(
+                f"unknown feature(s) {unknown}; valid columns for {args.bar_minutes}m: "
+                f"{available_feature_cols}"
+            )
+        if not requested:
+            raise SystemExit("--features was given but selected no columns")
+        feature_cols = requested
+    try:
+        featured = build_features(
+            raw,
+            bar_minutes=args.bar_minutes,
+            columns=feature_cols,
+            start=args.train_start,
+            end=test_end,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"cannot build features: {exc}") from None
     print(f"[data] {data_path.name}: {len(raw)} bars @ {args.bar_minutes}m, features on "
           f"{len(featured)} bars ({featured['date'].iloc[0]} .. {featured['date'].iloc[-1]})")
 
@@ -634,7 +695,7 @@ def main() -> int:
 
     # Warm the moving average on pre-test history so the MA rule is not stuck
     # in cash for its first lookback bars.
-    context = featured if test_end is None else featured.loc[featured["date"] < pd.Timestamp(test_end)]
+    context = raw if test_end is None else raw.loc[raw["date"] < pd.Timestamp(test_end)]
     context_prices = context["close"].to_numpy(dtype=float)
     ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)[-(len(test) - 1) :]
     ma_targets = ma_all[eval_start:]

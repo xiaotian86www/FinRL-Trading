@@ -31,5 +31,5 @@
 
 ## 故障处理
 
-交易所 API 不可达时，手动准备同字段 CSV（`date, open, high, low, close, volume, quote_volume, trades`）
+交易所 API 不可达时，手动准备同字段 CSV（`date, open, high, low, close, volume, quote_volume, trades, taker_buy_base_volume, taker_buy_quote_volume`）
 并用 `--data` 指定；训练过慢时减少 `--timesteps`、提高 `--threads`（不超过物理核数）或缩短训练区间。

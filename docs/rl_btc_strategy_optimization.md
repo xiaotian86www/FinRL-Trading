@@ -80,7 +80,7 @@
   - 日内 11 个：`ret1, ret1h, ret4h, ret1d, vol1d, rsi14, macd_hist, bb_pctb, atr14, trend5d, dd1d`。
 - 完整日内 16 个另含 `vol_z, tod_sin, tod_cos, dow_sin, dow_cos`；可通过 `--features` 选择。
 - 所有特征因果；z-score 只在训练集拟合。
-- 缺口：没有主动买卖量（`taker_buy_*` 被抓取脚本丢弃，见 `scripts/fetch_btc_usdt.py:124-141`）、没有成交笔数结构、没有 K 线形态 / 假突破 / 多尺度量能、没有阶段标签。
+- 特征集限定为 OHLCV 派生量；订单流、成交笔数结构、K 线形态 / 假突破 / 多尺度量能、阶段标签不参与默认训练。
 
 ### 2.4 评估证据
 
@@ -206,7 +206,7 @@
 
 优先补充：
 
-- 主动买卖比：`taker_buy_quote / quote_volume`，滚动均值 / 分位；
+- 主动买卖比：主动买入成交额 / 总成交额，滚动均值 / 分位；
 - 成交结构：`quote_volume / trades`、trades 增速、大单代理；
 - K 线形态：`CLV=(close-low)/(high-low)`、上下影线占比、实体 / 振幅；
 - 试探与失败：假跌破、放量滞涨、缩量二次测试、支撑位触碰次数；
@@ -240,7 +240,7 @@
 ### 4.6 数据与工程
 
 - 抓取 1m / 5m 数据用于盘中确认与成交模拟；15m 继续做决策层；
-- 保留 `taker_buy_*`、`trades`；可叠加资金费率、持仓量、强平数据作为“被迫卖出 / 底部恐慌”代理；
+- 保留主动买卖量与成交笔数字段；可叠加资金费率、持仓量、强平数据作为“被迫卖出 / 底部恐慌”代理；
 - 特征计算重构成流式状态机，回测 / 实盘共用；
 - 决策在 bar 收盘，成交在下一根开盘或盘中触发，避免收盘价成交的乐观假设。
 
@@ -295,7 +295,7 @@
 - `src/strategies/reward.py`：奖励配置与逐 bar 分量分解；
 - `src/strategies/execution.py`：订单、撮合、maker/taker 费用；
 - `src/strategies/ppo_model.py`：PPO 确定性推理；
-- `scripts/fetch_btc_usdt.py`：数据抓取（当前丢弃 taker 字段）；
+- `scripts/fetch_btc_usdt.py`：数据抓取与字段校验；
 - `results/feature_ablation_2026-12-11/`：特征消融 / 置换证据；
 - `results/wf15m_2026_seed42/` 等：walk-forward 结果；
 - `AGENTS.md`：运行与实验约束。

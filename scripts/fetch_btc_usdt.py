@@ -6,7 +6,8 @@ script pages with startTime/endTime until the requested window is covered.
 Only public market data is used: no API key is required.
 
 Output columns (UTC dates):
-    date, open, high, low, close, volume, quote_volume, trades
+    date, open, high, low, close, volume, quote_volume, trades,
+    taker_buy_base_volume, taker_buy_quote_volume
 
 Example
     D:/miniconda/envs/finrl/python.exe scripts/fetch_btc_usdt.py \
@@ -43,9 +44,21 @@ COLUMNS = [
     "close_time",
     "quote_volume",
     "trades",
-    "taker_buy_base",
-    "taker_buy_quote",
+    "taker_buy_base_volume",
+    "taker_buy_quote_volume",
     "ignore",
+]
+OUTPUT_COLUMNS = [
+    "date",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "quote_volume",
+    "trades",
+    "taker_buy_base_volume",
+    "taker_buy_quote_volume",
 ]
 
 
@@ -122,12 +135,32 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
 
     frame = pd.DataFrame(rows, columns=COLUMNS)
     frame = frame[
-        ["open_time", "open", "high", "low", "close", "volume", "quote_volume", "trades"]
+        [
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+            "trades",
+            "taker_buy_base_volume",
+            "taker_buy_quote_volume",
+        ]
     ].copy()
     frame["date"] = pd.to_datetime(frame["open_time"], unit="ms", utc=True).dt.tz_convert(None)
     if interval == "1d":
         frame["date"] = frame["date"].dt.normalize()
-    for col in ["open", "high", "low", "close", "volume", "quote_volume"]:
+    for col in [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_volume",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
+    ]:
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
     frame["trades"] = pd.to_numeric(frame["trades"], errors="coerce").astype("int64")
     frame = (
@@ -137,7 +170,7 @@ def fetch_klines(symbol: str, start: str, end: str, interval: str, timeout: floa
         .sort_values("date")
         .reset_index(drop=True)
     )
-    frame = frame[["date", "open", "high", "low", "close", "volume", "quote_volume", "trades"]]
+    frame = frame[OUTPUT_COLUMNS]
     validate(frame, interval)
     return frame
 
@@ -149,6 +182,11 @@ def validate(frame: pd.DataFrame, interval: str = "1d") -> None:
         raise SystemExit("dates are not monotonically increasing")
     if frame["date"].duplicated().any():
         raise SystemExit("duplicate dates in kline frame")
+    for col in ["taker_buy_base_volume", "taker_buy_quote_volume"]:
+        if frame[col].isna().any():
+            raise SystemExit(f"missing values in {col}")
+        if (frame[col] < 0).any():
+            raise SystemExit(f"negative values in {col}")
     bad = frame[(frame["close"] <= 0) | (frame["high"] < frame["low"])]
     if not bad.empty:
         raise SystemExit(f"invalid OHLC rows: {bad.head(3).to_dict('records')}")

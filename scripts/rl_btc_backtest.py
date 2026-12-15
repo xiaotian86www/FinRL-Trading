@@ -7,7 +7,8 @@ Pipeline
   2. build causal technical features and z-score them on the train window only
   3. train PPO on the train window with random fixed-length episodes
   4. walk the test window once, long-only with fees, and compare against
-     buy-and-hold, cash and a moving-average trend rule
+     buy-and-hold, cash, a moving-average trend rule and the public factor
+     benchmarks
   5. write a self-contained run directory under results/<date>_<time>_seed<seed>/
 
 Example
@@ -42,6 +43,7 @@ from btc_env import (  # noqa: E402
     periods_per_year,
 )
 from execution import ExecutionConfig  # noqa: E402
+from factors import FACTOR_NAMES, FACTOR_SPECS, factor_targets  # noqa: E402
 from reward import RewardConfig  # noqa: E402
 
 DEFAULT_DATA = ROOT / "data" / "crypto" / "BTCUSDT_1d.csv"
@@ -596,6 +598,24 @@ def block_bootstrap(
     }
 
 
+def align_benchmark_targets(
+    signal: np.ndarray, test_len: int, eval_start: int, n_eval: int
+) -> np.ndarray:
+    """Align a causal signal on the full context with the evaluated test bars.
+
+    The environment's first tradable bar is test[window - 1], so the signal at
+    that close must drive the first simulated return.  Keep every test row
+    before dropping the observation window; dropping one row here would leak
+    the next bar's signal into the current return.
+    """
+    values = np.asarray(signal, dtype=float)
+    if test_len <= 0:
+        raise ValueError("test_len must be positive")
+    if len(values) < test_len:
+        raise ValueError("signal must cover all test rows")
+    return values[-int(test_len) :][eval_start:][:n_eval]
+
+
 def simulate_target_weights(prices: np.ndarray, targets: np.ndarray, fee: float) -> dict:
     """Replay a target-weight path through the same fee model as the env."""
     if len(prices) != len(targets) + 1:
@@ -761,6 +781,7 @@ def _summary_header(summary: dict) -> list[str]:
         f"- rebalance: every {cfg['decision_interval']} bar(s), no-trade band "
         f"{cfg['rebalance_threshold']:.2%}, action smoothing {cfg['action_smoothing']:g}",
         f"- gamma: {cfg['gamma']:g}; MA-trend lookback: {cfg['ma_lookback']} bars",
+        f"- factor benchmarks: {', '.join(cfg.get('factor_benchmarks', {})) or 'none'}",
     ]
 
 
@@ -790,6 +811,31 @@ def _metrics_table(summary: dict) -> list[str]:
     return lines
 
 
+def _factor_table(summary: dict) -> list[str]:
+    specs = summary.get("config", {}).get("factor_benchmarks") or FACTOR_SPECS
+    lines = [
+        "",
+        "## Public factor benchmarks",
+        "",
+        "Long-only, causal weights decided on close[t] and charged the same per-leg fee; "
+        "each factor is a horizontal baseline, not a discovered signal.",
+        "",
+        "| strategy | definition | total return | Sharpe | max DD | turnover/yr | cost/yr |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for name, description in specs.items():
+        row = summary["results"].get(f"factor_{name}")
+        if row is None:
+            continue
+        lines.append(
+            f"| factor_{name} | {description} | {row['total_return']:+.2%} | "
+            f"{row['sharpe']:.2f} | {row['max_drawdown']:.2%} | "
+            f"{row.get('turnover_per_year', 0.0):.1f}x | "
+            f"{row.get('annual_cost_drag', 0.0):.2%} |"
+        )
+    return lines
+
+
 def write_metrics(summary: dict, path: Path) -> None:
     lines = ["# BTC-USDT spot RL backtest — metrics", ""]
     lines += _summary_header(summary)
@@ -797,7 +843,7 @@ def write_metrics(summary: dict, path: Path) -> None:
     lines += [
         "",
         "Notes: all strategies start at 1.0 on the first test bar and pay the same per-leg fee.",
-        "Buy-and-hold pays one entry fee; the RL and MA rules pay on every rebalance.",
+        "Buy-and-hold pays one entry fee; the RL, MA and factor rules pay on every rebalance.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -883,6 +929,17 @@ def write_report(summary: dict, path: Path) -> None:
     rl = summary["results"]["rl_ppo"]
     bh = summary["results"]["buy_and_hold"]
     ma = summary["results"]["ma_trend"]
+    factor_rows = {
+        name: row for name, row in summary["results"].items() if name.startswith("factor_")
+    }
+    factor_conclusion: list[str] = []
+    if factor_rows:
+        best_factor, best_row = max(factor_rows.items(), key=lambda item: item[1]["sharpe"])
+        factor_conclusion = [
+            f"- Best public factor by Sharpe: {best_factor} total {best_row['total_return']:+.2%}, "
+            f"Sharpe {best_row['sharpe']:.2f}, max drawdown {best_row['max_drawdown']:.2%}; "
+            f"PPO minus best factor: {100.0 * (rl['total_return'] - best_row['total_return']):+.2f} pp.",
+        ]
     lines = [
         f"# BTC-USDT spot RL backtest — {summary['run_id']} (seed {summary['config']['seed']})",
         "",
@@ -890,6 +947,7 @@ def write_report(summary: dict, path: Path) -> None:
     lines += _summary_header(summary)
     lines += ["", "## Results", ""]
     lines += _metrics_table(summary)
+    lines += _factor_table(summary)
     lines += _trade_table(summary)
     lines += _stress_table(summary)
     lines += _bootstrap_table(summary)
@@ -918,6 +976,7 @@ def write_report(summary: dict, path: Path) -> None:
             rd=rl["max_drawdown"],
             md=ma["max_drawdown"],
         ),
+        *factor_conclusion,
         "- Average turnover per bar {to:.2%}; annual fee drag {cost:.2%}. "
         "Treat the fee assumption as a first-order input.".format(
             to=rl.get("avg_turnover_per_bar", 0.0),
@@ -994,8 +1053,8 @@ def run_seed(
     # in cash for its first lookback bars.
     context = raw if args.test_end is None or args.test_end == "" else raw.loc[raw["date"] < pd.Timestamp(args.test_end)]
     context_prices = context["close"].to_numpy(dtype=float)
-    ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)[-(len(test) - 1) :]
-    ma_targets = ma_all[eval_start:][:n_eval]
+    ma_all = ma_trend_targets(context_prices, lookback=args.ma_lookback)
+    ma_targets = align_benchmark_targets(ma_all, len(test), eval_start, n_eval)
     ma_sim = simulate_target_weights(prices[: n_eval + 1], ma_targets, args.fee)
     ma_metrics = metrics_from_returns(pd.Series(ma_sim["returns"]), periods_per_year=periods_per_year_value)
     ma_metrics["avg_exposure"] = float(ma_targets.mean())
@@ -1014,8 +1073,35 @@ def run_seed(
         "rl_ppo": rl_metrics,
         "buy_and_hold": bh_metrics,
         "ma_trend": ma_metrics,
-        "cash": cash_metrics,
     }
+    factor_curves: dict[str, np.ndarray] = {}
+    factor_returns: dict[str, np.ndarray] = {}
+    for factor_name in FACTOR_NAMES:
+        factor_all = factor_targets(
+            factor_name, context, bar_minutes=args.bar_minutes
+        ).to_numpy(dtype=float)
+        factor_weights = align_benchmark_targets(factor_all, len(test), eval_start, n_eval)
+        factor_sim = simulate_target_weights(
+            prices[: n_eval + 1], factor_weights, args.fee
+        )
+        factor_metrics = metrics_from_returns(
+            pd.Series(factor_sim["returns"]), periods_per_year=periods_per_year_value
+        )
+        factor_metrics["avg_exposure"] = (
+            float(factor_weights.mean()) if len(factor_weights) else 0.0
+        )
+        factor_metrics["avg_turnover_per_bar"] = float(factor_sim["turnovers"].mean())
+        factor_metrics["turnover_per_year"] = float(factor_sim["turnovers"].sum() / years)
+        factor_metrics["gross_total_return"] = float(
+            np.prod(1.0 + factor_sim["returns"] + factor_sim["costs"]) - 1.0
+        )
+        factor_metrics["annual_cost_drag"] = float(
+            factor_sim["costs"].mean() * periods_per_year_value
+        )
+        results[f"factor_{factor_name}"] = factor_metrics
+        factor_returns[factor_name] = factor_sim["returns"]
+        factor_curves[factor_name] = (1.0 + factor_sim["returns"]).cumprod()
+    results["cash"] = cash_metrics
 
     stress: dict = {}
     if args.stress:
@@ -1053,16 +1139,24 @@ def run_seed(
                 pd.Series(ma_sim["returns"]), periods_per_year_value, args.bootstrap, args.bootstrap_block, seed + 3000
             ),
         }
+        for offset, (factor_name, factor_rets) in enumerate(factor_returns.items(), start=4):
+            bootstrap[f"factor_{factor_name}"] = block_bootstrap(
+                pd.Series(factor_rets),
+                periods_per_year_value,
+                args.bootstrap,
+                args.bootstrap_block,
+                seed + offset * 1000,
+            )
 
-    curves = pd.DataFrame(
-        {
-            "rl_ppo": (1.0 + rl_returns.to_numpy()).cumprod(),
-            "buy_and_hold": (1.0 + bh_returns).cumprod(),
-            "ma_trend": (1.0 + ma_sim["returns"]).cumprod(),
-            "cash": np.ones(len(history)),
-        },
-        index=pd.to_datetime(history["date"]),
-    )
+    curve_data = {
+        "rl_ppo": (1.0 + rl_returns.to_numpy()).cumprod(),
+        "buy_and_hold": (1.0 + bh_returns).cumprod(),
+        "ma_trend": (1.0 + ma_sim["returns"]).cumprod(),
+    }
+    for factor_name, factor_curve in factor_curves.items():
+        curve_data[f"factor_{factor_name}"] = factor_curve
+    curve_data["cash"] = np.ones(len(history))
+    curves = pd.DataFrame(curve_data, index=pd.to_datetime(history["date"]))
     curves.index.name = "date"
     curves_path = out_dir / "data" / "equity_curves.csv"
     curves.to_csv(curves_path)
@@ -1082,11 +1176,16 @@ def run_seed(
     fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
     for col in ["rl_ppo", "buy_and_hold", "ma_trend"]:
         axes[0].plot(curves.index, curves[col], label=col, linewidth=1.5)
+    for col in curves.columns:
+        if col.startswith("factor_"):
+            axes[0].plot(
+                curves.index, curves[col], label=col, linewidth=0.9, alpha=0.65
+            )
     axes[0].set_ylabel("growth of 1.0")
     axes[0].set_title(
         f"BTC-USDT spot out-of-sample equity @ {args.bar_minutes}m (seed {seed}, {args.fee:.2%} per leg)"
     )
-    axes[0].legend()
+    axes[0].legend(fontsize=7, ncol=2)
     axes[0].grid(alpha=0.3)
 
     axes[1].plot(pd.to_datetime(history["date"]), history["weight"], color="tab:blue", linewidth=1.2)
@@ -1138,6 +1237,9 @@ def run_seed(
             "net_arch": args.net_arch,
             "train_seconds": round(train_seconds, 1),
             "features": feature_cols,
+            "factor_benchmarks": {
+                name: FACTOR_SPECS[name] for name in FACTOR_NAMES
+            },
             "bootstrap": {"n_boot": args.bootstrap, "block_size": args.bootstrap_block},
             "stress": bool(args.stress),
         },
@@ -1229,6 +1331,33 @@ def _aggregate_table(summary: dict) -> list[str]:
     return lines
 
 
+def _aggregate_factor_table(summary: dict) -> list[str]:
+    specs = summary.get("config", {}).get("factor_benchmarks") or FACTOR_SPECS
+    results = summary["aggregate"]["results"]
+    lines = [
+        "",
+        "## Public factor benchmarks (mean across seeds)",
+        "",
+        "Long-only, causal weights decided on close[t] and charged the same per-leg fee; "
+        "the definitions are fixed ex ante, not fitted on the test window.",
+        "",
+        "| strategy | definition | total return | Sharpe | max DD |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for name, description in specs.items():
+        row = results.get(f"factor_{name}")
+        if row is None:
+            continue
+        total = row.get("total_return", {"mean": 0.0})
+        sharpe = row.get("sharpe", {"mean": 0.0})
+        dd = row.get("max_drawdown", {"mean": 0.0})
+        lines.append(
+            f"| factor_{name} | {description} | {total['mean']:+.2%} | "
+            f"{sharpe['mean']:.2f} | {dd['mean']:.2%} |"
+        )
+    return lines
+
+
 def _per_seed_table(summary: dict) -> list[str]:
     lines = [
         "",
@@ -1287,6 +1416,7 @@ def write_aggregate_report(summary: dict, path: Path) -> None:
         "",
     ]
     lines += _aggregate_table(summary)
+    lines += _aggregate_factor_table(summary)
     lines += _per_seed_table(summary)
     lines += _aggregate_stress_table(summary)
     lines += [
@@ -1425,8 +1555,13 @@ def main() -> int:
         parent_config["seeds"] = list(args.seeds)
         parent_config["n_seeds"] = len(args.seeds)
 
+        result_names = list(runs[0]["results"])
+        for run in runs[1:]:
+            for name in run["results"]:
+                if name not in result_names:
+                    result_names.append(name)
         aggregate = {
-            "results": _aggregate_metric_rows(runs, "results", ["rl_ppo", "buy_and_hold", "ma_trend", "cash"]),
+            "results": _aggregate_metric_rows(runs, "results", result_names),
             "stress": _aggregate_metric_rows(runs, "stress", list((runs[0].get("stress") or {}).keys())),
         }
         summary = {

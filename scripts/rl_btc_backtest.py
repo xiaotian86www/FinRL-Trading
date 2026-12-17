@@ -36,10 +36,11 @@ sys.path.insert(0, str(ROOT / "src" / "strategies"))
 
 from btc_env import (  # noqa: E402
     MINUTES_PER_DAY,
+    POSITION_FEATURE_COLUMNS,
     BTCPositionEnv,
     FeatureScaler,
+    FEATURE_COLUMNS,
     build_features,
-    feature_columns,
     periods_per_year,
 )
 from execution import ExecutionConfig  # noqa: E402
@@ -75,21 +76,21 @@ COMPACT_DAILY_FEATURES = [
     "macd_hist",
     "bb_pctb",
     "atr14",
-    "trend50",
+    "dist_sma50",
     "dd30",
 ]
 COMPACT_INTRADAY_FEATURES = [
     "ret1",
-    "ret1h",
-    "ret4h",
-    "ret1d",
-    "vol1d",
+    "ret4",
+    "ret16",
+    "ret96",
+    "vol96",
     "rsi14",
     "macd_hist",
     "bb_pctb",
     "atr14",
-    "trend5d",
-    "dd1d",
+    "dist_sma480",
+    "dd96",
 ]
 
 
@@ -186,9 +187,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--features",
         default=None,
-        help="comma-separated feature columns to feed the policy; defaults to the "
-        "compact default set (calendar columns and the volume z-score are available "
-        "but not selected by default)",
+        help="comma-separated feature columns to feed the policy; when given, exactly "
+        "these market and/or dynamic position features are used; when omitted, the "
+        "compact market default is used",
     )
     p.add_argument(
         "--window",
@@ -1475,28 +1476,35 @@ def main() -> int:
         if test_end is not None and pd.Timestamp(test_end) > last_bar + pd.Timedelta(minutes=args.bar_minutes):
             print(f"[warn] test_end {test_end} is after the last bar {last_bar}; the test window stops there")
 
-        available_feature_cols = feature_columns(args.bar_minutes)
-        feature_cols = list(
+        available_feature_cols = list(FEATURE_COLUMNS)
+        default_feature_cols = list(
             COMPACT_DAILY_FEATURES
             if args.bar_minutes >= MINUTES_PER_DAY
             else COMPACT_INTRADAY_FEATURES
         )
+        feature_cols = list(default_feature_cols)
         if args.features:
             requested = [name.strip() for name in args.features.split(",") if name.strip()]
-            unknown = [name for name in requested if name not in available_feature_cols]
+            unknown = [
+                name for name in requested
+                if name not in available_feature_cols and name not in POSITION_FEATURE_COLUMNS
+            ]
             if unknown:
                 raise SystemExit(
-                    f"unknown feature(s) {unknown}; valid columns for {args.bar_minutes}m: "
-                    f"{available_feature_cols}"
+                    f"unknown feature(s) {unknown}; valid market columns: "
+                    f"{available_feature_cols}; dynamic position features: {POSITION_FEATURE_COLUMNS}"
                 )
+            duplicates = sorted({name for name in requested if requested.count(name) > 1})
+            if duplicates:
+                raise SystemExit(f"duplicate feature(s) {duplicates}")
             if not requested:
                 raise SystemExit("--features was given but selected no columns")
             feature_cols = requested
+        market_feature_cols = [name for name in feature_cols if name in available_feature_cols]
         try:
             featured = build_features(
                 raw,
-                bar_minutes=args.bar_minutes,
-                columns=feature_cols,
+                columns=market_feature_cols,
                 start=args.train_start,
                 end=test_end,
             )
@@ -1512,7 +1520,7 @@ def main() -> int:
         if len(test_raw) < 30:
             raise SystemExit(f"test window too short: {len(test_raw)} feature rows")
 
-        scaler = FeatureScaler.fit(train_raw, columns=feature_cols)
+        scaler = FeatureScaler.fit(train_raw, columns=market_feature_cols)
         train = scaler.transform(train_raw)
         test = scaler.transform(test_raw)
         print(f"[data] train={train['date'].iloc[0]}..{train['date'].iloc[-1]} "

@@ -12,12 +12,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src" / "strategies"))
 
 from btc_env import (  # noqa: E402
-    DAILY_FEATURE_COLUMNS,
-    INTRADAY_FEATURE_COLUMNS,
+    FEATURE_COLUMNS,
     BTCPositionEnv,
     FeatureScaler,
     build_features,
-    feature_columns,
     periods_per_year,
 )
 from execution import ExecutionConfig  # noqa: E402
@@ -31,7 +29,7 @@ from scripts.rl_btc_backtest import (  # noqa: E402
 )
 
 
-def make_15m_frame(n: int = 4000, seed: int = 11) -> pd.DataFrame:
+def make_15m_frame(n: int = 13000, seed: int = 11) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     dates = pd.date_range("2026-01-01", periods=n, freq="15min")
     returns = rng.normal(0.0, 0.002, n)
@@ -52,8 +50,7 @@ def test_periods_per_year_and_feature_sets():
     assert periods_per_year(1440) == 365
     assert periods_per_year(60) == 8760
     assert periods_per_year(15) == 35040
-    assert feature_columns(1440) != feature_columns(15)
-    assert feature_columns(15) == INTRADAY_FEATURE_COLUMNS
+    assert all(not name.endswith(("h", "d")) for name in FEATURE_COLUMNS)
     for bad in (7, 0, -15):
         try:
             periods_per_year(bad)
@@ -67,33 +64,36 @@ def test_default_feature_selection_is_a_compact_subset():
     intraday = COMPACT_INTRADAY_FEATURES
     assert len(intraday) == 11
     # A subset of the full set, in the same order.
-    assert intraday == [name for name in INTRADAY_FEATURE_COLUMNS if name in set(intraday)]
+    assert intraday == [name for name in FEATURE_COLUMNS if name in set(intraday)]
     assert not {"tod_sin", "tod_cos", "dow_sin", "dow_cos", "vol_z"} & set(intraday)
-    assert {"rsi14", "dd1d", "vol1d"} <= set(intraday)
+    assert {"rsi14", "dd96", "vol96", "ret4", "ret16", "ret96", "dist_sma480"} <= set(
+        intraday
+    )
 
     daily = COMPACT_DAILY_FEATURES
     assert len(daily) == 10
-    assert daily == [name for name in DAILY_FEATURE_COLUMNS if name in set(daily)]
+    assert daily == [name for name in FEATURE_COLUMNS if name in set(daily)]
     assert "dow_sin" not in daily and "dow_cos" not in daily and "vol_z" not in daily
+    assert {"dist_sma50", "dd30"} <= set(daily)
 
 
 def test_intraday_features_are_causal():
     frame = make_15m_frame()
-    base = build_features(frame, bar_minutes=15)
+    base = build_features(frame)
 
     shocked = frame.copy()
     shocked.loc[shocked.index[-1], ["close", "high", "low"]] *= 1.05
-    after = build_features(shocked, bar_minutes=15)
+    after = build_features(shocked)
 
     cutoff = base["date"].iloc[-2]
-    left = base[base["date"] <= cutoff][INTRADAY_FEATURE_COLUMNS].to_numpy()
-    right = after[after["date"] <= cutoff][INTRADAY_FEATURE_COLUMNS].to_numpy()
+    left = base[base["date"] <= cutoff][FEATURE_COLUMNS].to_numpy()
+    right = after[after["date"] <= cutoff][FEATURE_COLUMNS].to_numpy()
     assert np.allclose(left, right), "future bars leaked into past intraday features"
 
 
 def test_intraday_features_are_finite_and_time_aware():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    assert not featured[INTRADAY_FEATURE_COLUMNS].isna().any().any()
+    featured = build_features(make_15m_frame())
+    assert not featured[FEATURE_COLUMNS].isna().any().any()
     assert len(featured) > 3000
     # Time-of-day features must actually vary within a full 96-bar day.
     counts = featured.groupby(featured["date"].dt.date).size()
@@ -103,8 +103,8 @@ def test_intraday_features_are_finite_and_time_aware():
 
 
 def test_intraday_env_accepts_intraday_features():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     scaled = scaler.transform(featured)
     env = BTCPositionEnv(scaled, window=32, fee=0.001, feature_cols=cols)
@@ -114,8 +114,8 @@ def test_intraday_env_accepts_intraday_features():
 
 
 def test_no_trade_band_suppresses_small_rebalances():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     scaled = scaler.transform(featured)
     env = BTCPositionEnv(
@@ -147,8 +147,8 @@ def test_no_trade_band_suppresses_small_rebalances():
 
 
 def test_no_trade_band_rejects_invalid_values():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     scaled = scaler.transform(featured)
     try:
@@ -160,8 +160,8 @@ def test_no_trade_band_rejects_invalid_values():
 
 
 def test_decision_interval_limits_rebalances():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     scaled = scaler.transform(featured)
     env = BTCPositionEnv(
@@ -311,8 +311,8 @@ def test_resolve_timeframe_keeps_explicit_values():
 
 
 def test_reset_restarts_the_decision_phase():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     env = BTCPositionEnv(
         scaler.transform(featured),
@@ -336,8 +336,8 @@ def test_reset_restarts_the_decision_phase():
 
 
 def test_info_date_and_history_keep_the_bar_timestamp():
-    featured = build_features(make_15m_frame(), bar_minutes=15)
-    cols = feature_columns(15)
+    featured = build_features(make_15m_frame())
+    cols = FEATURE_COLUMNS
     scaler = FeatureScaler.fit(featured.iloc[:2000], columns=cols)
     env = BTCPositionEnv(scaler.transform(featured), window=32, feature_cols=cols)
     env.reset(seed=0)
@@ -351,13 +351,13 @@ def test_info_date_and_history_keep_the_bar_timestamp():
 
 def test_build_features_accepts_a_column_subset():
     frame = make_15m_frame()
-    full = build_features(frame, bar_minutes=15)
+    full = build_features(frame)
     subset = ["ret1", "vol_z", "tod_cos"]
-    part = build_features(frame, bar_minutes=15, columns=subset)
+    part = build_features(frame, columns=subset)
 
     # Requested order is preserved, unselected features are gone, raw columns stay.
     assert list(part.columns[-len(subset) :]) == subset
-    assert "trend5d" not in part.columns
+    assert "dist_sma5" not in part.columns
     assert "close" in part.columns and "date" in part.columns
     assert not part[subset].isna().any().any()
     # A shorter warm-up means the subset can start earlier than the full build.
@@ -366,12 +366,12 @@ def test_build_features_accepts_a_column_subset():
     assert np.allclose(overlap[subset].to_numpy(), full[subset].to_numpy())
     # Calendar-only columns need no warm-up at all.
     cal = build_features(
-        frame, bar_minutes=15, columns=["tod_sin", "tod_cos", "dow_sin", "dow_cos"]
+        frame, columns=["tod_sin", "tod_cos", "dow_sin", "dow_cos"]
     )
     assert len(cal) == len(frame)
 
     # A comma separated string is accepted for CLI-style callers.
-    also = build_features(frame, bar_minutes=15, columns="ret1, rsi14")
+    also = build_features(frame, columns="ret1, rsi14")
     assert list(also.columns[-2:]) == ["ret1", "rsi14"]
 
     # The env is happy with the reduced frame, no other change needed.
@@ -382,7 +382,7 @@ def test_build_features_accepts_a_column_subset():
 
     for bad in ("", "ret1,nope", ["ret1", "ret1"]):
         try:
-            build_features(frame, bar_minutes=15, columns=bad)
+            build_features(frame, columns=bad)
         except ValueError:
             pass
         else:
@@ -391,24 +391,24 @@ def test_build_features_accepts_a_column_subset():
 
 def test_build_features_window_consumes_the_warmup_internally():
     frame = make_15m_frame()
-    full = build_features(frame, bar_minutes=15)
+    full = build_features(frame)
     start = full["date"].iloc[200]
     end = full["date"].iloc[400]
-    part = build_features(frame, bar_minutes=15, start=start, end=end)
+    part = build_features(frame, start=start, end=end)
 
     assert part["date"].iloc[0] == start
     assert part["date"].iloc[-1] == full["date"].iloc[399]
     assert len(part) == 200
     assert (part["date"] < end).all()
     assert np.allclose(
-        part[INTRADAY_FEATURE_COLUMNS].to_numpy(),
-        full[INTRADAY_FEATURE_COLUMNS].to_numpy()[200:400],
+        part[FEATURE_COLUMNS].to_numpy(),
+        full[FEATURE_COLUMNS].to_numpy()[200:400],
     )
 
     # Too little history before start is an error, not a silently shorter window.
     late = frame.loc[frame["date"] >= start]
     try:
-        build_features(late, bar_minutes=15, start=start)
+        build_features(late, start=start)
     except ValueError:
         pass
     else:

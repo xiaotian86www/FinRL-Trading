@@ -25,7 +25,7 @@ from scripts.rl_btc_backtest import (  # noqa: E402
 )
 
 
-def make_frame(n: int = 120, seed: int = 11) -> pd.DataFrame:
+def make_frame(n: int = 600, seed: int = 11) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     dates = pd.date_range("2022-01-01", periods=n, freq="D")
     returns = rng.normal(0.0005, 0.02, n)

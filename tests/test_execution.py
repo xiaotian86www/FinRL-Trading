@@ -74,7 +74,7 @@ def test_stop_gap_fills_at_open_and_clears_orders():
     assert engine.pending == []
 
 
-def _execution_frame(n: int = 400, seed: int = 11) -> pd.DataFrame:
+def _execution_frame(n: int = 1000, seed: int = 11) -> pd.DataFrame:
     frame = pd.DataFrame(
         {
             "date": pd.date_range("2022-01-01", periods=n, freq="D"),

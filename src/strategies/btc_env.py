@@ -56,47 +56,95 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-DAILY_FEATURE_COLUMNS = [
+# One feature registry for every bar size.  Every numeric suffix counts bars
+# (ret5 = five-bar log return, dist_sma50 = 50-bar SMA distance, vol20 =
+# 20-bar return standard deviation).  No feature encodes minutes or days, so
+# the same name means the same number of bars on 1m, 15m, 1h or 1d data.
+FEATURE_COLUMNS = [
     "ret1",
+    "ret4",
+    "ret16",
+    "ret96",
     "ret5",
     "ret20",
+    "vol96",
     "vol20",
     "rsi14",
     "macd_hist",
     "bb_pctb",
     "atr14",
-    "vol_z",
-    "trend50",
+    "dist_sma480",
+    "dist_sma50",
+    "dist_sma5",
+    "dist_sma20",
+    "dist_sma100",
+    "dd96",
     "dd30",
-    "dow_sin",
-    "dow_cos",
-]
-
-# Intraday features are anchored to wall-clock horizons (1h / 4h / 1d / 5d)
-# instead of raw bar counts, so the same observation means the same thing at
-# any bar size.  Time-of-day is included because crypto has a strong
-# session/Asia-Europe-US rhythm that a day-of-week code alone cannot express.
-INTRADAY_FEATURE_COLUMNS = [
-    "ret1",
-    "ret1h",
-    "ret4h",
-    "ret1d",
-    "vol1d",
-    "rsi14",
-    "macd_hist",
-    "bb_pctb",
-    "atr14",
+    "dd20",
     "vol_z",
-    "trend5d",
-    "dd1d",
+    "dist_upper10",
+    "dist_lower10",
+    "dist_upper20",
+    "dist_lower20",
+    "channel_width20",
+    "trend_align1",
+    "trend_align2",
     "tod_sin",
     "tod_cos",
     "dow_sin",
     "dow_cos",
+    "taker_imb",
+    "taker_imb_20",
 ]
 
-# Backwards-compatible alias: the daily feature set is the default.
-FEATURE_COLUMNS = DAILY_FEATURE_COLUMNS
+POSITION_FEATURE_COLUMNS = [
+    "in_position",
+    "bars_since_entry",
+    "unrealized_return",
+    "mfe",
+    "mae",
+    "giveback",
+    "drawdown_from_peak",
+]
+
+
+def position_feature_values(
+    *,
+    in_position: bool,
+    bars_since_entry: int,
+    entry_price: float,
+    close_price: float,
+    mfe: float,
+    mae: float,
+    direction: int = 1,
+) -> dict[str, float]:
+    """Raw (unclipped) position-exit features for a long (+1) or short (-1) trade.
+
+    mfe is the best favorable excursion (>= 0) and mae the worst adverse
+    excursion (<= 0), both measured as returns in the trade direction.
+    drawdown_from_peak is the signed return from the best favorable price.
+    """
+    values = {name: 0.0 for name in POSITION_FEATURE_COLUMNS}
+    if not in_position or entry_price <= 0.0 or close_price <= 0.0:
+        return values
+    direction = 1 if direction >= 0 else -1
+    unrealized = direction * (close_price / entry_price - 1.0)
+    mfe = max(0.0, float(mfe))
+    mae = min(0.0, float(mae))
+    best_price = entry_price * (1.0 + direction * mfe)
+    retrace = direction * (close_price / best_price - 1.0) if best_price > 0.0 else 0.0
+    values.update(
+        {
+            "in_position": 1.0,
+            "bars_since_entry": max(0.0, float(bars_since_entry)) / 120.0,
+            "unrealized_return": unrealized * 10.0,
+            "mfe": mfe * 10.0,
+            "mae": mae * 10.0,
+            "giveback": (mfe - unrealized) * 10.0,
+            "drawdown_from_peak": retrace * 10.0,
+        }
+    )
+    return values
 
 
 def periods_per_year(bar_minutes: int = 1440) -> int:
@@ -106,35 +154,19 @@ def periods_per_year(bar_minutes: int = 1440) -> int:
     return int(round(TRADING_DAYS * MINUTES_PER_DAY / bar_minutes))
 
 
-def feature_columns(bar_minutes: int = 1440) -> list[str]:
-    """Full feature set matching a bar size (daily for >= 1 day, intraday otherwise).
-
-    This is the complete set the module can compute; callers pick the subset they
-    actually feed the model (see scripts/rl_btc_backtest.py --features).
-    """
-    if bar_minutes >= MINUTES_PER_DAY:
-        return list(DAILY_FEATURE_COLUMNS)
-    periods_per_year(bar_minutes)  # validate the bar size
-    return list(INTRADAY_FEATURE_COLUMNS)
-
-
-
-
-
 def _select_feature_columns(canonical: list[str], columns: list[str] | str | None) -> list[str]:
     """Validate a requested feature subset against the canonical set."""
     if columns is None:
         return list(canonical)
     if isinstance(columns, str):
-        requested = [name.strip() for name in columns.split(",")]
+        requested = [name.strip() for name in columns.split(",") if name.strip()]
+        if not requested:
+            raise ValueError("columns selected no feature columns")
     else:
-        requested = [str(name).strip() for name in columns]
-    requested = [name for name in requested if name]
-    if not requested:
-        raise ValueError("columns selected no feature columns")
+        requested = [str(name).strip() for name in columns if str(name).strip()]
     unknown = [name for name in requested if name not in canonical]
     if unknown:
-        raise ValueError(f"unknown feature column(s) {unknown}; valid for this bar size: {canonical}")
+        raise ValueError(f"unknown feature column(s) {unknown}; valid features: {canonical}")
     duplicates = sorted({name for name in requested if requested.count(name) > 1})
     if duplicates:
         raise ValueError(f"duplicate feature column(s) {duplicates}")
@@ -142,14 +174,11 @@ def _select_feature_columns(canonical: list[str], columns: list[str] | str | Non
 
 
 def _select_output_columns(
-    df: pd.DataFrame, canonical: list[str], selected: list[str] | None
+    df: pd.DataFrame, canonical: list[str], selected: list[str]
 ) -> pd.DataFrame:
-    """Keep the raw columns plus the requested features, in the requested order.
-
-    Rows have already been dropped against the computed columns only.
-    """
+    """Keep the raw columns plus the requested features, in the requested order."""
     keep = [name for name in df.columns if name not in canonical]
-    keep += list(canonical) if selected is None else list(selected)
+    keep += list(selected)
     return df[keep].reset_index(drop=True)
 
 
@@ -157,24 +186,21 @@ def _slice_requested_window(
     df: pd.DataFrame,
     start: str | pd.Timestamp | None,
     end: str | pd.Timestamp | None,
-    bar_minutes: int,
 ) -> pd.DataFrame:
-    """Return the rows in [start, end), rejecting windows the frame cannot warm up.
-
-    The frame is expected to still carry the history *before* start: features
-    are computed on all of it, so the caller never prepends warm-up rows.
-    """
+    """Return the rows in [start, end), rejecting windows the frame cannot warm up."""
     if start is not None:
         lo = pd.Timestamp(start)
         sliced = df.loc[df["date"] >= lo]
         if sliced.empty:
             raise ValueError(f"no usable bars at or after the requested start {lo}")
         earliest = sliced["date"].iloc[0]
-        if earliest > lo + pd.Timedelta(minutes=bar_minutes):
-            raise ValueError(
-                f"frame does not reach back far enough for start={lo}: earliest usable bar "
-                f"is {earliest}; pass the history before start so the indicators can warm up"
-            )
+        if earliest > lo:
+            step = df["date"].diff().dropna().median() if len(df) > 1 else pd.Timedelta(0)
+            if earliest - lo > step:
+                raise ValueError(
+                    f"frame does not reach back far enough for start={lo}: earliest usable bar "
+                    f"is {earliest}; pass the history before start so the indicators can warm up"
+                )
         df = sliced
     if end is not None:
         df = df.loc[df["date"] < pd.Timestamp(end)]
@@ -183,57 +209,50 @@ def _slice_requested_window(
 
 def build_features(
     frame: pd.DataFrame,
-    bar_minutes: int = 1440,
     columns: list[str] | str | None = None,
     start: str | pd.Timestamp | None = None,
     end: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Attach causal features for the configured bar size.
+    """Attach causal bar-count features; the bar size is the caller choice.
 
-    bar_minutes=1440 keeps the original daily feature set; smaller values use
-    wall-clock intraday horizons.  Only bars up to and including each row are
-    used.
-
-    columns restricts which features are computed and returned (a comma
-    separated string is accepted for CLI convenience).  Unselected features are
-    not built at all, so the sample starts at the warm-up of the selected
-    columns only: a smaller selection can start earlier than a full build.
+    Every indicator aggregates a fixed number of bars, so the same registry
+    works unchanged on minute or daily data.  columns restricts which features
+    are computed and returned (a comma separated string is accepted for CLI
+    convenience).  Unselected features are not built at all, so the sample
+    starts at the warm-up of the selected columns only.  An explicit empty
+    list disables market features and returns the raw frame.
 
     start and end bound the returned bars as [start, end): pass the window you
-    want features *for*, while the frame still carries the earlier history the
-    indicators need.  Warm-up is therefore consumed inside this function, and
-    the first returned bar is already a valid feature row rather than a NaN row
-    the caller would drop.
+    want features for, while the frame still carries the earlier history the
+    indicators need.
     """
-    canonical = feature_columns(bar_minutes)
-    selected = _select_feature_columns(canonical, columns)
-    if bar_minutes >= MINUTES_PER_DAY:
-        return _build_daily_features(frame, selected, start, end)
-    return _build_intraday_features(frame, int(bar_minutes), selected, start, end)
+    selected = _select_feature_columns(FEATURE_COLUMNS, columns)
+    return _build_features(frame, selected, start, end)
 
 
-def _build_daily_features(
+def _true_range(df: pd.DataFrame, close: pd.Series) -> pd.Series:
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    prev_close = close.shift(1)
+    return pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+    ).max(axis=1)
+
+
+def _volume_z(volume: pd.Series, window: int) -> pd.Series:
+    log_volume = np.log1p(volume.astype(float))
+    mean = log_volume.rolling(window, min_periods=window).mean()
+    std = log_volume.rolling(window, min_periods=window).std()
+    return ((log_volume - mean) / std.replace(0.0, np.nan)).clip(-5.0, 5.0)
+
+
+def _build_features(
     frame: pd.DataFrame,
-    selected: list[str] | None = None,
-    start: str | pd.Timestamp | None = None,
-    end: str | pd.Timestamp | None = None,
+    selected: list[str],
+    start: str | pd.Timestamp | None,
+    end: str | pd.Timestamp | None,
 ) -> pd.DataFrame:
-    """Attach causal daily features to an OHLCV frame.
-
-    Parameters
-    ----------
-    frame : DataFrame with at least 'date', 'close' and 'volume'.
-            Rows must be sorted by date (the loader enforces this).
-
-    Returns
-    -------
-    DataFrame with 'date', 'close' and the requested feature columns (all
-    canonical daily columns when selected is None), warm-up NaNs dropped.  No
-    future information is used: every rolling window ends at the row's own
-    date.  Only the selected columns are computed, so rows that would only be
-    missing for unselected features are kept.
-    """
-    required = {"date", "close", "volume"}
+    required = {"date", "open", "high", "low", "close", "volume"}
     missing = required - set(frame.columns)
     if missing:
         raise ValueError(f"frame is missing columns: {sorted(missing)}")
@@ -243,137 +262,76 @@ def _build_daily_features(
     if (df["close"] <= 0).any():
         raise ValueError("close must be strictly positive")
 
-    wanted = set(DAILY_FEATURE_COLUMNS) if selected is None else set(selected)
+    wanted = set(selected)
     close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    volume = df["volume"].astype(float)
     log_close = np.log(close)
-    ret1 = log_close.diff() if {"ret1", "vol20"} & wanted else None
+    log_ret = log_close.diff()
 
-    if "ret1" in wanted:
-        df["ret1"] = ret1
-    if "ret5" in wanted:
-        df["ret5"] = log_close.diff(5)
-    if "ret20" in wanted:
-        df["ret20"] = log_close.diff(20)
-    if "vol20" in wanted:
-        df["vol20"] = ret1.rolling(20, min_periods=20).std() * np.sqrt(TRADING_DAYS)
+    for window in (1, 4, 5, 16, 20, 96):
+        name = f"ret{window}"
+        if name in wanted:
+            df[name] = log_close.diff(window)
+    for window in (20, 96):
+        name = f"vol{window}"
+        if name in wanted:
+            df[name] = log_ret.rolling(window, min_periods=window).std()
+    if "vol_z" in wanted:
+        df["vol_z"] = _volume_z(volume, 20)
     if "rsi14" in wanted:
         df["rsi14"] = (_rsi(close, 14) - 50.0) / 50.0
-
     if "macd_hist" in wanted:
         macd = _ema(close, 12) - _ema(close, 26)
         signal = _ema(macd, 9)
         df["macd_hist"] = (macd - signal) / close * 100.0
-
     if "bb_pctb" in wanted:
         mid = close.rolling(20, min_periods=20).mean()
         std = close.rolling(20, min_periods=20).std()
         upper = mid + 2.0 * std
         lower = mid - 2.0 * std
         df["bb_pctb"] = ((close - lower) / (upper - lower).replace(0.0, np.nan) - 0.5).clip(-0.5, 0.5)
-
     if "atr14" in wanted:
-        prev_close = close.shift(1)
-        true_range = pd.concat(
-            [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
-            axis=1,
-        ).max(axis=1)
+        true_range = _true_range(df, close)
         df["atr14"] = true_range.rolling(14, min_periods=14).mean() / close * 100.0
 
-    if "vol_z" in wanted:
-        log_volume = np.log1p(df["volume"].astype(float))
-        vol_mean = log_volume.rolling(20, min_periods=20).mean()
-        vol_std = log_volume.rolling(20, min_periods=20).std()
-        df["vol_z"] = ((log_volume - vol_mean) / vol_std.replace(0.0, np.nan)).clip(-5.0, 5.0)
+    if {"dist_upper20", "dist_lower20", "channel_width20"} & wanted:
+        window = 20
+        upper20 = high.shift(1).rolling(window, min_periods=window).max() if {"dist_upper20", "channel_width20"} & wanted else None
+        lower20 = low.shift(1).rolling(window, min_periods=window).min() if {"dist_lower20", "channel_width20"} & wanted else None
+        if "dist_upper20" in wanted:
+            df["dist_upper20"] = (close / upper20 - 1.0) * 100.0
+        if "dist_lower20" in wanted:
+            df["dist_lower20"] = (close / lower20 - 1.0) * 100.0
+        if "channel_width20" in wanted:
+            df["channel_width20"] = (upper20 - lower20) / close * 100.0
+    if {"dist_upper10", "dist_lower10"} & wanted:
+        window = 10
+        if "dist_upper10" in wanted:
+            df["dist_upper10"] = (close / high.shift(1).rolling(window, min_periods=window).max() - 1.0) * 100.0
+        if "dist_lower10" in wanted:
+            df["dist_lower10"] = (close / low.shift(1).rolling(window, min_periods=window).min() - 1.0) * 100.0
 
-    if "trend50" in wanted:
-        df["trend50"] = (close / close.rolling(50, min_periods=50).mean() - 1.0) * 100.0
-    if "dd30" in wanted:
-        df["dd30"] = (close / close.rolling(30, min_periods=30).max() - 1.0) * 100.0
+    sma_by_window: dict[int, pd.Series] = {}
+    for window in (5, 20, 50, 100, 480):
+        name = f"dist_sma{window}"
+        if name in wanted:
+            sma_by_window[window] = close.rolling(window, min_periods=window).mean()
+            df[name] = (close / sma_by_window[window] - 1.0) * 100.0
+    if {"trend_align1", "trend_align2"} & wanted:
+        for window in (20, 50, 100):
+            if window not in sma_by_window:
+                sma_by_window[window] = close.rolling(window, min_periods=window).mean()
+        if "trend_align1" in wanted:
+            df["trend_align1"] = (sma_by_window[20] / sma_by_window[50] - 1.0) * 100.0
+        if "trend_align2" in wanted:
+            df["trend_align2"] = (sma_by_window[50] / sma_by_window[100] - 1.0) * 100.0
 
-    if {"dow_sin", "dow_cos"} & wanted:
-        dow = df["date"].dt.dayofweek.astype(float)
-        if "dow_sin" in wanted:
-            df["dow_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
-        if "dow_cos" in wanted:
-            df["dow_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
-
-    present = [name for name in DAILY_FEATURE_COLUMNS if name in wanted]
-    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=present + ["close"])
-    df = _slice_requested_window(df, start, end, MINUTES_PER_DAY)
-    return _select_output_columns(df, DAILY_FEATURE_COLUMNS, selected)
-
-
-def _build_intraday_features(
-    frame: pd.DataFrame,
-    bar_minutes: int,
-    selected: list[str] | None = None,
-    start: str | pd.Timestamp | None = None,
-    end: str | pd.Timestamp | None = None,
-) -> pd.DataFrame:
-    """Causal features for sub-daily bars, using wall-clock horizons."""
-    required = {"date", "close", "volume", "high", "low"}
-    missing = required - set(frame.columns)
-    if missing:
-        raise ValueError(f"frame is missing columns: {sorted(missing)}")
-    bars_per_day = int(round(MINUTES_PER_DAY / bar_minutes))
-    bars_per_hour = max(1, int(round(60 / bar_minutes)))
-    ppy = periods_per_year(bar_minutes)
-
-    df = frame.copy()
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
-    if (df["close"] <= 0).any():
-        raise ValueError("close must be strictly positive")
-
-    wanted = set(INTRADAY_FEATURE_COLUMNS) if selected is None else set(selected)
-    close = df["close"].astype(float)
-    log_close = np.log(close)
-    ret1 = log_close.diff() if {"ret1", "vol1d"} & wanted else None
-
-    if "ret1" in wanted:
-        df["ret1"] = ret1
-    if "ret1h" in wanted:
-        df["ret1h"] = log_close.diff(bars_per_hour)
-    if "ret4h" in wanted:
-        df["ret4h"] = log_close.diff(4 * bars_per_hour)
-    if "ret1d" in wanted:
-        df["ret1d"] = log_close.diff(bars_per_day)
-    if "vol1d" in wanted:
-        df["vol1d"] = ret1.rolling(bars_per_day, min_periods=bars_per_day).std() * np.sqrt(ppy)
-
-    if "rsi14" in wanted:
-        df["rsi14"] = (_rsi(close, 14) - 50.0) / 50.0
-
-    if "macd_hist" in wanted:
-        macd = _ema(close, 12) - _ema(close, 26)
-        signal = _ema(macd, 9)
-        df["macd_hist"] = (macd - signal) / close * 100.0
-
-    if "bb_pctb" in wanted:
-        mid = close.rolling(20, min_periods=20).mean()
-        std = close.rolling(20, min_periods=20).std()
-        upper = mid + 2.0 * std
-        lower = mid - 2.0 * std
-        df["bb_pctb"] = ((close - lower) / (upper - lower).replace(0.0, np.nan) - 0.5).clip(-0.5, 0.5)
-
-    if "atr14" in wanted:
-        prev_close = close.shift(1)
-        true_range = pd.concat(
-            [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
-            axis=1,
-        ).max(axis=1)
-        df["atr14"] = true_range.rolling(14, min_periods=14).mean() / close * 100.0
-
-    if "vol_z" in wanted:
-        log_volume = np.log1p(df["volume"].astype(float))
-        vol_mean = log_volume.rolling(bars_per_day, min_periods=bars_per_day).mean()
-        vol_std = log_volume.rolling(bars_per_day, min_periods=bars_per_day).std()
-        df["vol_z"] = ((log_volume - vol_mean) / vol_std.replace(0.0, np.nan)).clip(-5.0, 5.0)
-
-    if "trend5d" in wanted:
-        df["trend5d"] = (close / close.rolling(5 * bars_per_day, min_periods=5 * bars_per_day).mean() - 1.0) * 100.0
-    if "dd1d" in wanted:
-        df["dd1d"] = (close / close.rolling(bars_per_day, min_periods=bars_per_day).max() - 1.0) * 100.0
+    for name in ("dd20", "dd30", "dd96"):
+        if name in wanted:
+            window = int(name[2:])
+            df[name] = (close / close.rolling(window, min_periods=window).max() - 1.0) * 100.0
 
     if {"tod_sin", "tod_cos"} & wanted:
         minutes = df["date"].dt.hour * 60.0 + df["date"].dt.minute + df["date"].dt.second / 60.0
@@ -389,11 +347,21 @@ def _build_intraday_features(
         if "dow_cos" in wanted:
             df["dow_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
 
-    present = [name for name in INTRADAY_FEATURE_COLUMNS if name in wanted]
-    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=present + ["close"])
-    df = _slice_requested_window(df, start, end, bar_minutes)
-    return _select_output_columns(df, INTRADAY_FEATURE_COLUMNS, selected)
+    if {"taker_imb", "taker_imb_20"} & wanted:
+        if "taker_buy_base_volume" in df.columns:
+            taker = df["taker_buy_base_volume"].astype(float)
+        else:
+            taker = volume * 0.5
+        ratio = (taker / volume.replace(0.0, np.nan) - 0.5).fillna(0.0).clip(-0.5, 0.5)
+        if "taker_imb" in wanted:
+            df["taker_imb"] = ratio
+        if "taker_imb_20" in wanted:
+            df["taker_imb_20"] = ratio.rolling(20, min_periods=20).mean()
 
+    present = [name for name in selected if name in df.columns]
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=present + ["close"])
+    df = _slice_requested_window(df, start, end)
+    return _select_output_columns(df, FEATURE_COLUMNS, selected)
 
 @dataclass
 class FeatureScaler:
@@ -410,7 +378,7 @@ class FeatureScaler:
 
     @classmethod
     def fit(cls, frame: pd.DataFrame, columns: list[str] | None = None) -> "FeatureScaler":
-        cols = list(columns or FEATURE_COLUMNS)
+        cols = [name for name in FEATURE_COLUMNS if name in frame.columns] if columns is None else list(columns)
         values = frame[cols].to_numpy(dtype=float)
         mean = values.mean(axis=0)
         std = values.std(axis=0, ddof=0)
@@ -488,7 +456,12 @@ class BTCPositionEnv(Env):
         self.reward_config = reward_config or RewardConfig()
         self.random_start = bool(random_start)
         self.episode_length = None if episode_length is None else int(episode_length)
-        self.feature_cols = list(feature_cols or FEATURE_COLUMNS)
+        if feature_cols is None:
+            requested_cols = [name for name in FEATURE_COLUMNS if name in df.columns]
+        else:
+            requested_cols = list(feature_cols)
+        self.position_feature_cols = [name for name in requested_cols if name in POSITION_FEATURE_COLUMNS]
+        self.feature_cols = [name for name in requested_cols if name not in POSITION_FEATURE_COLUMNS]
         if not 0.0 < action_smoothing <= 1.0:
             raise ValueError("action_smoothing must be in (0, 1]")
         self.action_smoothing = float(action_smoothing)
@@ -527,7 +500,7 @@ class BTCPositionEnv(Env):
 
         # action = target BTC weight; cash weight is 1 - action
         self.action_space = spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32)
-        obs_dim = self.window * len(self.feature_cols) + 1
+        obs_dim = self.window * len(self.feature_cols) + 1 + len(self.position_feature_cols)
         # The pipeline z-scores features on the train split, but the env also
         # accepts raw features for tests/experiments, so do not cap the bound.
         self.observation_space = spaces.Box(
@@ -668,8 +641,13 @@ class BTCPositionEnv(Env):
         entry = trade["entry_notional"] / trade["qty_bought"]
         if entry <= 0.0:
             return
-        trade["mae"] = min(trade["mae"], low / entry - 1.0)
-        trade["mfe"] = max(trade["mfe"], high / entry - 1.0)
+        direction = int(trade.get("direction", 1))
+        if direction >= 0:
+            trade["mae"] = min(trade["mae"], low / entry - 1.0)
+            trade["mfe"] = max(trade["mfe"], high / entry - 1.0)
+        else:
+            trade["mae"] = min(trade["mae"], -(high / entry - 1.0))
+            trade["mfe"] = max(trade["mfe"], -(low / entry - 1.0))
 
     def _apply_fill(self, fill: Fill, bar_index: int) -> None:
         """Apply one full fill to cash, BTC quantity and average entry."""
@@ -699,6 +677,7 @@ class BTCPositionEnv(Env):
             if self._trade is None:
                 self._trade = {
                     "trade_id": self._next_trade_id,
+                    "direction": 1,
                     "entry_date": self.dates[bar_index],
                     "entry_bar": bar_index,
                     "entry_notional": 0.0,
@@ -747,10 +726,33 @@ class BTCPositionEnv(Env):
                 self.avg_entry = 0.0
                 self._close_trade(fill.price, bar_index, fill.tag)
 
+    def _position_features(self) -> np.ndarray:
+        if not self.position_feature_cols:
+            return np.zeros(0, dtype=np.float32)
+        trade = self._trade
+        in_position = trade is not None and self.btc_qty > EPS and trade["qty_bought"] > EPS
+        if not in_position:
+            return np.zeros(len(self.position_feature_cols), dtype=np.float32)
+        entry_price = float(trade["entry_notional"] / trade["qty_bought"])
+        close_now = float(self.close[self.t])
+        bars = int(self.t) - int(trade["entry_bar"])
+        values = position_feature_values(
+            in_position=True,
+            bars_since_entry=bars,
+            entry_price=entry_price,
+            close_price=close_now,
+            mfe=float(trade["mfe"]),
+            mae=float(trade["mae"]),
+            direction=int(trade.get("direction", 1)),
+        )
+        raw = np.array([values[name] for name in self.position_feature_cols], dtype=np.float64)
+        return np.clip(raw, -20.0, 20.0).astype(np.float32)
     def _obs(self) -> np.ndarray:
         rows = self.features[self.t - self.window + 1 : self.t + 1]
-        obs = np.concatenate([rows.reshape(-1), np.array([self.weight], dtype=np.float32)])
-        return obs.astype(np.float32)
+        parts = [rows.reshape(-1), np.array([self.weight], dtype=np.float32)]
+        if self.position_feature_cols:
+            parts.append(self._position_features())
+        return np.concatenate(parts).astype(np.float32)
 
     def _reward(
         self,

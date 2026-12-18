@@ -154,17 +154,21 @@
 策略输出不变（仍为 `Box(0,1)` 的目标 BTC 权重），在 action 与会计之间插入确定性执行层 `src/strategies/execution.py`：
 
 - 唯一执行路径：`close[t]` 决策，`t+1` 的 OHLC 撮合，结果不再一律按收盘价成交；
-- 入场：默认 `--entry-order-type limit`，在决策收盘价下方 `--limit-offset-bps` 挂买单；`market` 则下一根开盘市价买入，用于纯市价对照；
-- 减仓 / 清仓：市价卖出；`--stop-loss-pct` > 0 时按 `avg_entry*(1-stop)` 维持一张保护性止损；
+- 入场：默认 `--entry-order-type limit`，在决策收盘价下方 `--limit-offset-bps` 挂买单；`market` 则下一根开盘市价买入；
+- 减仓 / 清仓：默认 `--exit-order-type market` 下一根开盘市价卖出；`limit` 则在决策收盘价上方 `--limit-offset-bps` 挂限价卖单；`--stop-loss-pct` > 0 时按 `avg_entry*(1-stop)` 维持一张保护性止损；
+- 买卖方向都支持限价 / 市价：目标权重模式由 entry/exit 配置选择；显式订单模式用 `Order(side, kind, qty, limit_price=..., tag=...)`，通过 `OrderEngine.submit()` 或 `BTCPositionEnv.step_orders()` 提交。`tag` 必填且不能为空，是自由格式的审计标签，原样进入 `Fill.tag` 并在平仓成交时成为 `trades.csv` 的 `exit_reason`（引擎自己生成的订单用 `entry` / `exit` / `stop`）；订单簿的路由、覆盖与撤销只看槽位、买卖方向和订单类型，不依赖 `tag`。限价单必须给出正的 `limit_price`，市价单禁止携带价格；
+- 订单生命周期（简化规则）：开仓方向（买单）都是日单，`t+1` 未成交自动撤销；平仓方向（卖单）不自动过期，限价卖单与止损单可跨 bar 挂起直到成交或被新单覆盖；平仓方向只有一个普通单槽位，限价 / 市价卖单不会同时存在，支持通过无参 `OrderEngine.cancel_exit()`（环境层用 `env.engine.cancel_exit()`）手工撤销当前平仓单；保护性止损不可手工撤销；
+- 订单簿最多保留两笔单：一笔普通单（市价或限价，同一槽位新单覆盖旧单）和一笔止损单（新止损覆盖旧止损）；撮合优先级为止损单→市价单→限价单，止损触发后清掉同仓位的其他挂单，避免重复卖出；
+- 市价单在下一根开盘直接按市价成交（未成交的剩余部分不保留）；若市价卖单尚未撮合，可在下一根 bar 撮合前用上述撤单接口撤销；显式订单模式同样支持撤销平仓方向的限价 / 市价卖单；
 - 费用：`--maker-fee` / `--taker-fee` 分开；限价挂单成交付 maker，市价 / 止损 / 跳空穿价付 taker；
-- 保守撮合：OHLC 无法还原 bar 内路径，止损优先于入场，跳空按开盘价成交；挂单 `--order-ttl` 到期撤销；
+- 撮合优先级：先检查条件止损；若未触发，市价单在下一根开盘成交，最后撮合限价单；跳空按开盘价成交；
 - 状态记录：`test_bars.csv` 增加 cash、btc_qty、avg_entry、realized/unrealized PnL、fill_count、maker/taker fee 列。
 
 未实现：事件触发、非对称平滑、结构化动作、完整状态机、1m 盘中路径、移动止损、部分成交概率模型。
 
 #### 4.1.4 验收标准
 
-- [x] 满仓到空仓可在 N 根 bar 内完成：清仓是下一根开盘市价，N=1；限价入场仍受 TTL / 未成交限制。
+- [x] 满仓到空仓可在 N 根 bar 内完成：默认清仓是下一根开盘市价，N=1；若配置限价卖出，卖单会跨 bar 挂起直到触及、被覆盖或手工撤销，不保证 N=1 离场。
 - [x] 每次交易有事件日志：`seed_<n>/data/trades.csv` 每笔连续多头一行，含入场/出场时间与均价、qty、pnl、return、fees、bars_held、MAE、MFE、n_fills、exit_reason；未平仓在 episode 结束按最后 close 标记为 `open / episode_end`。
 - [x] 费用可按 maker / taker 分别设置。
 - [x] 回测成交价不再一律用收盘价：按 t+1 OHLC 撮合。

@@ -229,10 +229,20 @@ def parse_args() -> argparse.Namespace:
         default="limit",
         help="entry: limit below the decision close (default) or next-open market",
     )
-    p.add_argument("--limit-offset-bps", type=float, default=10.0, help="entry limit offset below the decision close")
+    p.add_argument(
+        "--exit-order-type",
+        choices=("limit", "market"),
+        default="market",
+        help="reduction/exit: next-open market (default) or limit above the decision close",
+    )
+    p.add_argument(
+        "--limit-offset-bps",
+        type=float,
+        default=10.0,
+        help="generated limit offset from the decision close (below for buys, above for sells)",
+    )
     p.add_argument("--slippage-bps", type=float, default=0.0, help="adverse slippage on market/stop fills")
     p.add_argument("--stop-loss-pct", type=float, default=0.0, help="protective stop below average entry; 0 disables")
-    p.add_argument("--order-ttl", type=int, default=4, help="bars an unfilled entry limit stays alive")
     p.add_argument("--fill-buffer-bps", type=float, default=0.0, help="extra limit-trigger buffer")
     p.add_argument(
         "--order-refresh-threshold",
@@ -311,10 +321,10 @@ def build_execution_config(
         maker_fee=fee if maker_fee is None else maker_fee,
         taker_fee=fee if taker_fee is None else taker_fee,
         entry_order_type=getattr(args, "entry_order_type", "limit"),
+        exit_order_type=getattr(args, "exit_order_type", "market"),
         slippage_bps=getattr(args, "slippage_bps", 0.0),
         limit_offset_bps=getattr(args, "limit_offset_bps", 10.0),
         stop_loss_pct=getattr(args, "stop_loss_pct", 0.0),
-        order_ttl=getattr(args, "order_ttl", 4),
         fill_buffer_bps=getattr(args, "fill_buffer_bps", 0.0),
         order_refresh_threshold=getattr(args, "order_refresh_threshold", 0.02),
     )
@@ -763,6 +773,7 @@ def _summary_header(summary: dict) -> list[str]:
         f"- fee: {cfg['fee']:.4%} per leg, long-only spot, no leverage",
         (
             f"- execution: entry {cfg['execution']['entry_order_type']}, "
+            f"exit {cfg['execution']['exit_order_type']}, "
             f"maker {cfg['execution']['maker_fee']:.4%}, taker {cfg['execution']['taker_fee']:.4%}, "
             f"limit offset {cfg['execution']['limit_offset_bps']:g} bps, "
             f"stop {cfg['execution']['stop_loss_pct']:.2%}"
@@ -1224,10 +1235,10 @@ def run_seed(
                 "maker_fee": exec_cfg.maker_fee,
                 "taker_fee": exec_cfg.taker_fee,
                 "entry_order_type": exec_cfg.entry_order_type,
+                "exit_order_type": exec_cfg.exit_order_type,
                 "slippage_bps": exec_cfg.slippage_bps,
                 "limit_offset_bps": exec_cfg.limit_offset_bps,
                 "stop_loss_pct": exec_cfg.stop_loss_pct,
-                "order_ttl": exec_cfg.order_ttl,
                 "fill_buffer_bps": exec_cfg.fill_buffer_bps,
                 "order_refresh_threshold": exec_cfg.order_refresh_threshold,
             },
@@ -1410,6 +1421,7 @@ def write_aggregate_report(summary: dict, path: Path) -> None:
         f"dd {cfg['reward']['drawdown_penalty']:g}, tail {cfg['reward']['tail_penalty']:g}, "
         f"ruin {cfg['reward']['ruin_penalty']:g} at {cfg['reward']['ruin_threshold']:.2%})",
         f"- execution: entry {cfg['execution']['entry_order_type']}, "
+        f"exit {cfg['execution']['exit_order_type']}, "
         f"maker {cfg['execution']['maker_fee']:.4%}, taker {cfg['execution']['taker_fee']:.4%}, "
         f"delay {cfg['execution_delay_bars']} bar(s)",
         "",

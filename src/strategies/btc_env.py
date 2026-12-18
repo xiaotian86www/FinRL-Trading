@@ -24,6 +24,7 @@ orders decided at close[t] are matched on bar t+1.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -31,10 +32,10 @@ import pandas as pd
 from gymnasium import Env, spaces
 
 try:  # package import
-    from .execution import EPS, ExecutionConfig, Fill, OrderEngine
+    from .execution import EPS, ExecutionConfig, Fill, Order, OrderEngine
     from .reward import RewardBreakdown, RewardConfig
 except ImportError:  # top-level import used by scripts and tests
-    from execution import EPS, ExecutionConfig, Fill, OrderEngine
+    from execution import EPS, ExecutionConfig, Fill, Order, OrderEngine
     from reward import RewardBreakdown, RewardConfig
 
 TRADING_DAYS = 365  # crypto trades every day; used for annualisation only
@@ -843,7 +844,31 @@ class BTCPositionEnv(Env):
         desired = float(np.clip(target, 0.0, 1.0))
         return self._step_orders(desired)
 
-    def _step_orders(self, desired: float):
+    def step_orders(self, orders: Sequence[Order]):
+        """Advance one bar using explicit order tickets decided at close[t].
+
+        Tickets are matched against bar ``t+1`` and follow the engine's book
+        rules: buying limits are day orders, selling limits and stops persist,
+        and a new ordinary/stop order overwrites the previous one in its slot.
+        Pass no ticket to leave resting closing orders alone; call
+        ``engine.cancel_exit()`` to cancel a pending closing market/limit order.
+        Target-weight generation is skipped for this bar, so the path can
+        express any buy/sell market/limit price.
+        """
+        tickets = list(orders)
+        for order in tickets:
+            if not isinstance(order, Order):
+                raise TypeError("step_orders expects Order instances")
+        self._steps_since_decision = self.decision_interval
+        return self._step_orders(explicit_orders=tickets)
+
+
+    def _step_orders(
+        self,
+        desired: float | None = None,
+        *,
+        explicit_orders: Sequence[Order] | None = None,
+    ):
         """One bar with explicit orders: decide at close[t], fill at t+1."""
         start_equity = self.equity
         price_t = self.close[self.t]
@@ -851,7 +876,15 @@ class BTCPositionEnv(Env):
         target_delta = 0.0
         self._trade_reward_pending = {"mae": 0.0, "time": 0.0, "tail": 0.0}
         self._steps_since_decision += 1
-        if self._steps_since_decision >= self.decision_interval:
+        if explicit_orders is not None:
+            # Submit into the two-slot book.  Resting sell limits/stops are
+            # deliberately not cleared here: only a newer order in the same
+            # slot (or a fill) removes them.
+            for order in explicit_orders:
+                self.engine.submit(order)
+        elif self._steps_since_decision >= self.decision_interval:
+            if desired is None:
+                raise ValueError("desired target weight is required")
             self._steps_since_decision = 0
             if abs(desired - w_prev) < self.rebalance_threshold:
                 target = w_prev
@@ -884,7 +917,8 @@ class BTCPositionEnv(Env):
             else:
                 taker_total += fill.fee
         self._update_trade_excursion(self.low[self.t + 1], self.high[self.t + 1])
-        self.engine.sync_stop(self.btc_qty, self.avg_entry)
+        if explicit_orders is None:
+            self.engine.sync_stop(self.btc_qty, self.avg_entry)
 
         self.t += 1
         self.equity = self.cash + self.btc_qty * self.close[self.t]
